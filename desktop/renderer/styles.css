@@ -189,6 +189,61 @@ html[data-theme="neon"] {
   --shadow-float: 0 2px 4px rgba(0, 0, 0, .4), 0 14px 34px rgba(0, 0, 0, .40);
 }
 
+/* ---------- 每个主题的性格（背景光/材质/描边，不只换色） ---------- */
+html[data-theme="washi"] #wallpaper {
+  background-image:
+    repeating-linear-gradient(115deg, rgba(120, 95, 60, .035) 0 1px, transparent 1px 7px),
+    radial-gradient(1200px 700px at 12% -10%, rgba(176, 74, 53, .11), transparent 60%),
+    radial-gradient(900px 600px at 100% 112%, rgba(120, 90, 50, .12), transparent 60%),
+    linear-gradient(180deg, #f7f2e9 0%, #efe7da 100%);
+}
+html[data-theme="washi"] .card { border-color: rgba(43, 37, 32, .16); }
+html[data-theme="washi"] .brand-mark { border-radius: 9px; }
+html[data-theme="washi"] .card-head h2 > .ms { border-radius: 7px; }
+
+html[data-theme="millennium"] #wallpaper {
+  background-image:
+    linear-gradient(160deg, #f1f4f8 0%, #d5dde8 38%, #b4c2d4 68%, #e2e9f2 100%);
+}
+html[data-theme="millennium"] .card {
+  border-color: rgba(255, 255, 255, .8);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .95), 0 12px 30px rgba(40, 60, 90, .20), 0 2px 6px rgba(40, 60, 90, .10);
+}
+html[data-theme="millennium"] .card:hover {
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .95), 0 18px 44px rgba(40, 60, 90, .26), 0 3px 8px rgba(40, 60, 90, .12);
+}
+
+html[data-theme="dream"] #wallpaper {
+  background-image:
+    radial-gradient(900px 620px at 85% -5%, rgba(202, 170, 255, .48), transparent 62%),
+    radial-gradient(760px 540px at -5% 32%, rgba(160, 230, 220, .42), transparent 60%),
+    radial-gradient(700px 600px at 60% 115%, rgba(255, 190, 220, .46), transparent 62%),
+    linear-gradient(180deg, #f3edf9 0%, #eaf5f3 100%);
+}
+html[data-theme="dream"] .card { border-color: rgba(255, 255, 255, .72); }
+
+html[data-theme="ink"] #wallpaper {
+  background-image:
+    radial-gradient(1000px 620px at 85% -10%, rgba(134, 178, 212, .20), transparent 62%),
+    radial-gradient(760px 560px at -10% 12%, rgba(90, 120, 150, .16), transparent 60%),
+    linear-gradient(180deg, #121418 0%, #0d0f12 100%);
+}
+html[data-theme="ink"] .card { border-color: rgba(200, 214, 230, .16); }
+
+html[data-theme="neon"] #wallpaper {
+  background-image:
+    radial-gradient(900px 620px at 88% -8%, rgba(255, 77, 166, .24), transparent 62%),
+    radial-gradient(800px 600px at 5% 100%, rgba(64, 200, 255, .18), transparent 62%),
+    linear-gradient(180deg, #0e1018 0%, #120d18 100%);
+}
+html[data-theme="neon"] .card {
+  border-color: rgba(61, 225, 255, .22);
+  box-shadow: inset 0 1px 0 rgba(61, 225, 255, .25), 0 10px 30px rgba(255, 77, 166, .10), var(--shadow-lift);
+}
+html[data-theme="neon"] .btn.primary {
+  box-shadow: 0 0 0 1px rgba(61, 225, 255, .35), 0 10px 30px rgba(255, 77, 166, .40);
+}
+
 /* ---------- background layers ---------- */
 #wallpaper {
   position: fixed; inset: 0; z-index: 0;
