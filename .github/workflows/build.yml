@@ -338,13 +338,27 @@ jobs:
         # 和 linux 侧一样用 --locked：Windows 也得按锁文件里的版本编，
         # 否则同一个 tag 在两个平台上解析出的依赖可能不是同一套。
         run: |
-          # ort-sys 2.0.0-rc.11 的 copy-dylibs 在 Windows 上依次往
-          # target\release、target\release\examples、target\release\deps 三处放
-          # ONNX Runtime 的 DLL。后两个目录不存在时 symlink 失败 → 回退到
-          # fs::copy(...).unwrap() → panic（dynamic_link.rs:42，NotFound）。
-          # 它假设这些目录已存在，而 cargo 不保证建 examples。2026-12-25
-          # rust-cache 失效、从零重编 ort-sys 时第一次踩到。先建好再编。
-          New-Item -ItemType Directory -Force -Path target/release/examples,target/release/deps | Out-Null
+          # ort-sys 2.0.0-rc.11 的 copy-dylibs 在 Windows 上按
+          # `OUT_DIR.ancestors().nth(3)` 算“exe 旁边”，再往它和它下面
+          # examples/、deps/ 三处放 ONNX Runtime 的 DLL；目录不存在时
+          # symlink 失败 → 回退 fs::copy(...).unwrap() → panic
+          # （dynamic_link.rs:42 NotFound，2026-12-25 rust-cache 失效重编
+          # 时踩到）。
+          # 新 Cargo（1.101）的 build-script 目录多了一层包名：
+          #   target\release\build\ort-sys\<hash>\out
+          # 所以 nth(3) 得到的是 target\release\build 而不是 release
+          # （日志里的 rerun-if-changed=...\target\release\build\DirectML.dll
+          # 就是证据）。它接着还会去找 build\examples、build\deps。
+          # 我们按新布局把这两目录建好（顺手也建 release\examples、deps
+          # 兼容旧布局）。DLL 落在 build 下不影响产物：onnxruntime 静态链接，
+          # DirectML.dll 是系统自带（Wine job 另有桩），发行 zip 只收 exe+models。
+          $dirs = @(
+            'target/release/examples'
+            'target/release/deps'
+            'target/release/build/examples'
+            'target/release/build/deps'
+          )
+          foreach ($d in $dirs) { New-Item -ItemType Directory -Force -Path $d | Out-Null }
           cargo build --release --locked
 
       - name: 取静态 ffmpeg（随包分发）

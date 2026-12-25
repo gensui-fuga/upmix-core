@@ -216,7 +216,8 @@ fn ui(frame: &mut Frame, app: &App) {
 }
 
 fn main() -> anyhow::Result<()> {
-    let input = std::env::args().nth(1).map(PathBuf::from);
+    // args_os：args() 遇到非法 Unicode 的参数（Windows 路径常见）会 panic。
+    let input = std::env::args_os().nth(1).map(PathBuf::from);
     let mut app = App::new(input);
 
     enable_raw_mode()?;
