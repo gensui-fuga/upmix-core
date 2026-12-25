@@ -192,6 +192,38 @@ fn default_output(input: &Path, outdir: Option<&Path>, format: &str) -> PathBuf 
     }
 }
 
+/// 批量内输出路径去重：同一目录里同时有 `song.flac` 和 `song.wav` 时，两者
+/// 的默认输出都叫 `song_5.1.flac`，不去重就会静默互相覆盖（GUI 的
+/// `out_path_for` 早就有 (2) 后缀处理，CLI 这边一直漏着）。冲突时按 GUI
+/// 同一套规则改成 `song (2)_5.1.flac`、`song (3)_5.1.flac`。
+fn unique_output(
+    mut out: PathBuf,
+    input: &Path,
+    format: &str,
+    used: &mut std::collections::HashSet<PathBuf>,
+) -> PathBuf {
+    if used.contains(&out) {
+        let dir = out
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let stem = input
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("output");
+        let mut n = 2u32;
+        loop {
+            out = dir.join(format!("{stem} ({n})_5.1.{format}"));
+            if !used.contains(&out) {
+                break;
+            }
+            n += 1;
+        }
+    }
+    used.insert(out.clone());
+    out
+}
+
 fn run_batch(cli: &Cli, normalize: NormalizeMode, dir: &Path, t0: Instant) -> Result<()> {
     let mut files: Vec<PathBuf> = Vec::new();
     for e in std::fs::read_dir(dir)
@@ -227,17 +259,22 @@ fn run_batch(cli: &Cli, normalize: NormalizeMode, dir: &Path, t0: Instant) -> Re
 
     let mut ok = 0usize;
     let mut failed = 0usize;
+    // 本批已经定下的输出路径（去重 + 防止 skip-existing 被后续同名文件覆盖）。
+    let mut used: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
     for (i, input) in files.iter().enumerate() {
-        let out = default_output(input, cli.outdir.as_deref(), &cli.format);
-        if cli.skip_existing && out.exists() {
+        let base = default_output(input, cli.outdir.as_deref(), &cli.format);
+        if cli.skip_existing && base.exists() {
+            // 记进 used：后面的 song.wav 即使要走 (2) 也不能回头覆盖这个已存在的 base。
+            used.insert(base.clone());
             eprintln!(
                 "[{}/{}] skip (exists): {}",
                 i + 1,
                 files.len(),
-                out.display()
+                base.display()
             );
             continue;
         }
+        let out = unique_output(base, input, &cli.format, &mut used);
         eprintln!("[{}/{}] {}", i + 1, files.len(), input.display());
         match process_one(cli, normalize, input, &out, false, Instant::now()) {
             Ok(()) => ok += 1,
