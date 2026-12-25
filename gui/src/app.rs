@@ -34,6 +34,9 @@ enum Msg {
 pub struct App {
     files: Vec<PathBuf>,
     selected: Option<usize>,
+    /// 通过「选择文件…」加入、或命令行传入的文件。它们不一定在 `indir`
+    /// 目录里，重新扫描不能被 `scan_dir` 冲掉。
+    manual: Vec<PathBuf>,
 
     mode: Mode,
     tab: Tab,
@@ -104,17 +107,20 @@ impl App {
         let indir = default_music_dir();
         let mut files = scan_dir(&indir);
         let mut selected = None;
+        let mut manual = Vec::new();
         if let Some(p) = &initial {
             if !files.contains(p) {
                 files.insert(0, p.clone());
             }
             selected = files.iter().position(|f| f == p);
+            manual.push(p.clone());
         }
         let theme = theme::washi();
         let card_alpha = theme.card.to_srgba_unmultiplied()[3] as f32 / 255.0;
         let mut app = Self {
             files,
             selected,
+            manual,
             mode: Mode::Fast,
             tab: Tab::Mix,
             accent: theme.accent,
@@ -169,6 +175,25 @@ impl App {
             ));
         }
         app
+    }
+
+    /// 重新扫描 `indir`，并把手动加入的文件并回来；当前选中项按路径保留。
+    ///
+    /// 以前每次扫描都会 `selected = None`，而「选择文件…」加进来的文件在
+    /// 下一次扫描就被 `scan_dir` 的结果覆盖没了 —— 用户刚选好要转的歌，
+    /// 跑完一轮或点一下扫描，列表里就找不到了。
+    fn rescan(&mut self) {
+        let prev = self.selected.and_then(|i| self.files.get(i).cloned());
+        let mut files = scan_dir(&self.indir);
+        for m in &self.manual {
+            if m.exists() && !files.contains(m) {
+                files.push(m.clone());
+            }
+        }
+        files.sort();
+        files.dedup();
+        self.files = files;
+        self.selected = prev.and_then(|p| self.files.iter().position(|f| *f == p));
     }
 
     fn fast_config(&self) -> UpmixConfig {
@@ -292,12 +317,24 @@ impl App {
             match r {
                 Ok(p) => {
                     self.status = format!("完成 · {secs:.1}s → {}", p.display());
+                    if self.mode == Mode::Auto && self.keep_stems {
+                        self.status.push_str(&format!(
+                            " · stems 在 {}",
+                            stems_cache_dir().display()
+                        ));
+                    }
                     self.status_ok = Some(true);
                 }
                 Err(e) if e.starts_with("完成 ") => {
                     // 批量里有文件被跳过，但其余成功了——别把整批说成"失败"，
                     // 也别标成绿色让它看起来一切正常。
                     self.status = format!("{e} · {secs:.1}s");
+                    if self.mode == Mode::Auto && self.keep_stems {
+                        self.status.push_str(&format!(
+                            " · stems 在 {}",
+                            stems_cache_dir().display()
+                        ));
+                    }
                     self.status_ok = Some(false);
                 }
                 Err(e) => {
@@ -305,8 +342,9 @@ impl App {
                     self.status_ok = Some(false);
                 }
             }
-            self.files = scan_dir(&self.indir);
-            self.selected = None;
+            // 重扫但保留选中与手动加入的文件。旧代码在这里 `selected = None`
+            // 且直接用 scan_dir 覆盖 files：手动选进来的歌一跑完就消失了。
+            self.rescan();
         }
     }
 
@@ -340,7 +378,9 @@ impl eframe::App for App {
             None => theme::paint_backdrop(ui, &self.theme),
         }
 
-        // 把图片拖进窗口 = 设为壁纸。
+        // 拖进窗口：音频文件 → 加入列表并选中；目录 → 设为音源目录；
+        // 其他（图片等）→ 壁纸。旧代码把任何拖入的文件都当壁纸，拖一首歌
+        // 进来只会得到「加载失败：打不开图片」，还得自己回去点选择文件。
         let dropped: Vec<std::path::PathBuf> = ui.ctx().input(|i| {
             i.raw
                 .dropped_files
@@ -348,8 +388,27 @@ impl eframe::App for App {
                 .map(|f| f.path().to_path_buf())
                 .collect()
         });
-        if let Some(p) = dropped.first() {
-            self.set_wallpaper(ui.ctx(), p);
+        for p in &dropped {
+            if p.is_dir() {
+                self.indir = p.to_string_lossy().into_owned();
+                self.manual.clear();
+                self.selected = None;
+                self.rescan();
+                self.status = format!("音源目录：{}（{} 首）", self.indir, self.files.len());
+                self.status_ok = None;
+            } else if upmix_core::fileio::is_input_path(p) {
+                if !self.manual.iter().any(|m| m == p) {
+                    self.manual.push(p.clone());
+                }
+                self.rescan();
+                if let Some(i) = self.files.iter().position(|f| f == p) {
+                    self.selected = Some(i);
+                }
+                self.status = format!("已加入：{}", file_name(p));
+                self.status_ok = None;
+            } else {
+                self.set_wallpaper(ui.ctx(), p);
+            }
         }
 
         // 主题 / 强调色 / 透明度一变就存盘，下次启动直接恢复。
@@ -409,11 +468,15 @@ impl eframe::App for App {
                 theme::hairline(ui, &self.theme);
                 ui.add_space(10.0);
 
-                egui::ScrollArea::vertical().show(ui, |ui| match self.tab {
+                // 每个 tab 各自的滚动位置：共用同一个 ScrollArea id 时，切页
+                // 会停留在上一页的滚动偏移上（比如从教程底部切回重混）。
+                egui::ScrollArea::vertical()
+                    .id_salt(self.tab as u8)
+                    .show(ui, |ui| match self.tab {
                     Tab::Mix => self.tab_mix(ui),
                     Tab::Tutorial => tab_tutorial(ui, &self.theme),
                     Tab::Settings => self.tab_settings(ui),
-                });
+                    });
                 ui.add_space(10.0);
             });
     }
@@ -421,8 +484,16 @@ impl eframe::App for App {
 
 impl App {
     fn tab_mix(&mut self, ui: &mut egui::Ui) {
+        // 运行中锁定模式 / 音源 / 参数：以前这些控件照样能点、能拖，但正在跑的
+        // 任务用的是启动那一刻的快照——界面显示新值、实际还是旧值，用户以为
+        // 改的参数生效了。灰掉它们，等这轮结束再改。
+        let running = self.running;
+
         // mode
         theme::card(&self.theme).show(ui, |ui| {
+            if running {
+                ui.disable();
+            }
             ui.set_width(ui.available_width());
             ui.label(RichText::new("模式").size(16.0).color(self.theme.ink));
             ui.add_space(4.0);
@@ -442,13 +513,17 @@ impl App {
 
         // source
         theme::card(&self.theme).show(ui, |ui| {
+            if running {
+                ui.disable();
+            }
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.label(RichText::new("音源").size(16.0).color(self.theme.ink));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.small_button("⟳ 扫描").clicked() {
-                        self.files = scan_dir(&self.indir);
-                        self.selected = None;
+                        self.rescan();
+                        self.status = format!("已扫描：{} 首", self.files.len());
+                        self.status_ok = None;
                     }
                 });
             });
@@ -457,12 +532,13 @@ impl App {
                 ui.label(RichText::new("音乐文件夹").color(self.theme.ink2));
                 let resp = ui.add(
                     egui::TextEdit::singleline(&mut self.indir)
-                        .hint_text("要转换的目录，回车扫描")
+                        .hint_text("要转换的目录，回车或点走即扫描")
                         .desired_width(ui.available_width()),
                 );
-                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    self.files = scan_dir(&self.indir);
-                    self.selected = None;
+                // 只认 Enter 的话：改完路径直接点「开始重混」→ lost_focus 但
+                // 没按 Enter，列表还是旧的，跑的是旧目录里的歌。失焦一律重扫。
+                if resp.lost_focus() {
+                    self.rescan();
                 }
             });
             ui.add_space(4.0);
@@ -484,8 +560,15 @@ impl App {
             theme::hairline(ui, &self.theme);
             ui.add_space(6.0);
             if self.files.is_empty() {
+                let msg = if expand(&self.indir).is_dir() {
+                    "这个目录里没有音频文件（.flac / .wav）。".to_string()
+                } else {
+                    format!("目录不存在：{}", self.indir.trim())
+                };
+                ui.label(RichText::new(msg).color(self.theme.ink3));
                 ui.label(
-                    RichText::new("没找到 .flac/.wav。上面填个音乐文件夹再回车。")
+                    RichText::new("可以把音频文件或文件夹直接拖进窗口，或用上面的按钮选。")
+                        .size(12.0)
                         .color(self.theme.ink3),
                 );
             }
@@ -496,7 +579,9 @@ impl App {
                     for (i, p) in self.files.iter().enumerate() {
                         let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("?");
                         let sel = self.selected == Some(i);
-                        if ui
+                        // hover 给出完整路径：扫描会收两层子目录，不同目录里的
+                        // 同名歌只看文件名根本分不清。
+                        let resp = ui
                             .selectable_label(
                                 sel,
                                 RichText::new(name).color(if sel {
@@ -505,8 +590,8 @@ impl App {
                                     self.theme.ink
                                 }),
                             )
-                            .clicked()
-                        {
+                            .on_hover_text(p.display().to_string());
+                        if resp.clicked() {
                             self.selected = Some(i);
                         }
                     }
@@ -537,6 +622,9 @@ impl App {
 
         // params
         theme::card(&self.theme).show(ui, |ui| {
+            if running {
+                ui.disable();
+            }
             ui.set_width(ui.available_width());
             ui.label(RichText::new("参数").size(16.0).color(self.theme.ink));
             ui.add_space(2.0);
@@ -635,7 +723,9 @@ impl App {
                         RichText::new("路由：人声→中置，鼓/贝斯低频→LFE，other 侧向→环绕。\
                                        路由在分离之后生效；内置引擎不缓存 stems，\
                                        每次运行都会重新分离，调参试听要等它跑完。\
-                                       要复用分离结果请用命令行的 --stem-cache。")
+                                       要复用分离结果请用命令行的 --stem-cache。\
+                                       勾选「保留 stems」会写到系统临时目录 \
+                                       upmix-stem-cache/（<歌名>_vocals.wav 等 4 个）。")
                             .size(12.0)
                             .color(self.theme.ink3),
                     );
@@ -649,23 +739,40 @@ impl App {
         theme::card(&self.theme).show(ui, |ui| {
             ui.set_width(ui.available_width());
             let enabled = !self.running && self.match_selected();
-            ui.add_enabled_ui(enabled, |ui| {
-                if ui
-                    .add(
-                        egui::Button::new(
-                            RichText::new("▶  开始重混  →  5.1")
-                                .size(16.0)
-                                .color(self.theme.card),
-                        )
-                        .fill(self.accent)
-                        .corner_radius(10)
-                        .min_size(egui::vec2(ui.available_width(), 44.0)),
-                    )
-                    .clicked()
-                {
-                    self.start();
+            let btn = ui.add_enabled(
+                enabled,
+                egui::Button::new(
+                    RichText::new("▶  开始重混  →  5.1")
+                        .size(16.0)
+                        .color(self.theme.card),
+                )
+                .fill(self.accent)
+                .corner_radius(10)
+                .min_size(egui::vec2(ui.available_width(), 44.0)),
+            );
+            let pressed = btn.clicked();
+            // 禁用按钮默认点了毫无反应。把「为什么不能点」写在悬停提示里。
+            let why = if self.running {
+                "任务正在运行，等这一轮跑完"
+            } else if self.batch {
+                if self.files.is_empty() {
+                    "列表里没有音频文件，先扫描或把文件拖进窗口"
+                } else {
+                    ""
                 }
-            });
+            } else if self.selected.is_none() {
+                "先在列表里选一首歌，或勾「批量处理列表全部」"
+            } else if !self.match_selected() {
+                "选中的文件不在了，点「⟳ 扫描」刷新"
+            } else {
+                ""
+            };
+            if !why.is_empty() {
+                let _ = btn.on_disabled_hover_text(why);
+            }
+            if pressed {
+                self.start();
+            }
             if self.running {
                 ui.add_space(8.0);
                 if self.indeterminate {
@@ -718,24 +825,39 @@ impl App {
     fn apply_pick(&mut self, target: PickTarget, out: PickOutcome) {
         match (target, out) {
             (PickTarget::Files, PickOutcome::Files(paths)) => {
-                // sort() 会打乱下标：不重算的话 selected 会指到另一首歌上，
-                // 用户以为选的是 A，点开始转出来的是 B。
-                let keep = self.selected.and_then(|i| self.files.get(i).cloned());
+                // 手动选的文件记进 manual：它们未必在 indir 目录里，rescan 时
+                // 不能像以前那样被 scan_dir 的结果直接覆盖掉。
+                let n = paths.len();
                 for p in paths {
-                    if !self.files.iter().any(|f| f == &p) {
-                        self.files.push(p);
+                    if !self.manual.iter().any(|m| m == &p) {
+                        self.manual.push(p);
                     }
                 }
-                self.files.sort();
-                self.selected = keep.and_then(|p| self.files.iter().position(|f| *f == p));
+                self.rescan();
+                if n > 1 && !self.batch {
+                    // 一次选多个文件，目的通常就是全部处理。不自动勾上的话，
+                    // 没选中单项时「开始」按钮还是灰的，用户得自己再找复选框。
+                    self.batch = true;
+                    self.status = format!(
+                        "已加入 {n} 个文件，自动勾选「批量处理列表全部」（共 {} 首）",
+                        self.files.len()
+                    );
+                } else {
+                    self.status = format!("已加入 {n} 个文件，列表共 {} 首", self.files.len());
+                }
+                self.status_ok = None;
             }
             (PickTarget::InputDir, PickOutcome::Dir(d)) => {
                 self.indir = d.to_string_lossy().into_owned();
-                self.files = scan_dir(&self.indir);
-                self.selected = None;
+                self.manual.clear();
+                self.rescan();
+                self.status = format!("已切换音源目录：{} 首", self.files.len());
+                self.status_ok = None;
             }
             (PickTarget::OutputDir, PickOutcome::Dir(d)) => {
                 self.outdir = d.to_string_lossy().into_owned();
+                self.status = format!("输出目录：{}", self.outdir);
+                self.status_ok = None;
             }
             // 选择器只会在匹配的模式下产出对应结果，这里只是兜底。
             _ => {}
@@ -1037,20 +1159,20 @@ fn tab_tutorial(ui: &mut egui::Ui, t: &Theme) {
         };
 
         h(ui, "① 选音源");
-        p(ui, "把 .flac / .wav 放进音乐目录，或点「重新扫描」，在列表里选中一首。");
+        p(ui, "把 .flac / .wav 放进音乐目录，或点「⟳ 扫描」，在列表里选中一首。也可以把文件或文件夹直接拖进窗口。");
 
         h(ui, "② 选模式");
         p(ui, "· 快速（STFT）：几秒完成。用左右声道相位差估计空间，人声自动居中、环绕有包围感。适合日常、批量。");
         p(ui, "· 自动分离（Demucs）：先用神经网络把歌拆成人声/鼓/贝斯/其他，再按原生 5.1 规则摆位。质量最好，但 CPU 上约 5× 实时（4 分钟歌约 20 分钟）。");
 
         h(ui, "③ 调参数");
-        p(ui, "LFE 低频增益：控制低频冲击力（默认 -6 dB，回放会补 +10 dB）。");
+        p(ui, "LFE 低频增益：控制低频冲击力（默认 -3 dB，回放会补 +10 dB）。");
         p(ui, "环绕增益 / 延迟：控制后方包围感的强弱与延迟（Haas 效应）。");
         p(ui, "人声聚焦：把中频人声往中置推。");
         p(ui, "STFT 窗：越大频率分辨率越高，越小瞬态越好。4096 是平衡点。");
 
         h(ui, "④ 开始");
-        p(ui, "点「开始重混 → 5.1」，输出写在源文件旁：<名字>_5.1.flac（6 声道 FL FR FC LFE BL BR）。");
+        p(ui, "点「开始重混 → 5.1」，输出默认写在源文件旁（填了输出目录则写那里）：<名字>_5.1.flac（6 声道 FL FR FC LFE BL BR）。");
 
         h(ui, "通道是怎么摆的");
         p(ui, "FL/FR 前置＝音乐主体与立体声宽度；C 中置＝人声/主音；LFE＝20–120 Hz 低频；BL/BR 环绕＝环境、混响、扩散场。");
@@ -1064,25 +1186,39 @@ fn tab_tutorial(ui: &mut egui::Ui, t: &Theme) {
     });
 }
 
+/// 用户主目录：Windows 优先 USERPROFILE（通常没有 HOME），Unix 优先 HOME。
+fn home_path() -> Option<PathBuf> {
+    let first = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    std::env::var_os(first)
+        .or_else(|| std::env::var_os("HOME"))
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+}
+
 /// 展开 `~/`（Linux/macOS）或 `~\` 风格路径；拼接一律交给 PathBuf，Windows 会自己用 `\`。
 pub(crate) fn expand(path: &str) -> PathBuf {
     let p = path.trim();
     if p == "~" {
-        if let Some(h) = std::env::var_os("HOME") {
-            return PathBuf::from(h);
+        if let Some(h) = home_path() {
+            return h;
         }
     }
     if let Some(rest) = p.strip_prefix("~/") {
-        if let Some(h) = std::env::var_os("HOME") {
-            return PathBuf::from(h).join(rest);
+        if let Some(h) = home_path() {
+            return h.join(rest);
         }
     }
     if let Some(rest) = p.strip_prefix("~\\") {
-        if let Some(h) = std::env::var_os("USERPROFILE") {
-            return PathBuf::from(h).join(rest);
+        if let Some(h) = home_path() {
+            return h.join(rest);
         }
     }
     PathBuf::from(p)
+}
+
+/// 自动分离保留的 stems 写到哪（和 `run_one_auto` 里实际使用的一致）。
+fn stems_cache_dir() -> PathBuf {
+    std::env::temp_dir().join("upmix-stem-cache")
 }
 
 // ---- 配置持久化：记住主题 / 强调色 / 透明度 ----
@@ -1181,6 +1317,10 @@ fn run_batch_fast(
     tx: Sender<Msg>,
 ) -> Result<PathBuf, String> {
     let total = inputs.len();
+    // 进度按「整批」算：第 i 首占 [i/total, (i+1)/total] 这段区间。
+    // 旧代码直接把单首的 (a,b) 发出去，批量时进度条每首歌从 0% 重新爬，
+    // 用户看到 0→100→0→100 来回跳，根本不知道整批还剩多久。
+    let total_units = total.max(1) * 1000;
     let mut last = PathBuf::new();
     // 批量不能因为一个坏文件就全停：以前这里用 `?`，只要有一首是单声道
     // （或读取失败），后面的歌一首都不会处理，用户只看到一条报错。
@@ -1214,7 +1354,12 @@ fn run_batch_fast(
         // 终止整批，同样记下来继续。
         let processed = Upmixer::new(cfg.clone())
             .process_with_progress(&buf, |a, b| {
-                let _ = tx.send(Msg::Progress(a, b));
+                let frac = if b > 0 {
+                    (a.min(b) as u128 * 1000 / b as u128) as usize
+                } else {
+                    0
+                };
+                let _ = tx.send(Msg::Progress(i * 1000 + frac, total_units));
             })
             .map_err(|e| e.to_string());
         let out = match processed {
@@ -1295,14 +1440,12 @@ fn run_one_auto(
     tx: &Sender<Msg>,
     used: &mut HashSet<PathBuf>,
 ) -> Result<PathBuf, String> {
-    let tmp = std::env::temp_dir().join("upmix-stem-cache");
+    let tmp = stems_cache_dir();
     std::fs::create_dir_all(&tmp).ok();
     let track = input
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("track");
-
-    let _ = tmp;
 
     // 内置引擎：纯 Rust + ONNX Runtime，不需要 Python、不联网。
     let _ = tx.send(Msg::Stage("读取音频 …".into()));
@@ -1393,12 +1536,14 @@ fn file_name(p: &Path) -> String {
 }
 
 fn default_music_dir() -> String {
-    if let Some(home) = std::env::var_os("HOME") {
-        let m = PathBuf::from(&home).join("Music");
+    // Windows 上 HOME 通常没设（只有 USERPROFILE）；旧代码只看 HOME，
+    // 默认目录于是落到 "."（程序的当前目录），不是用户的音乐文件夹。
+    if let Some(home) = home_path() {
+        let m = home.join("Music");
         if m.is_dir() {
             return m.to_string_lossy().into_owned();
         }
-        return PathBuf::from(home).to_string_lossy().into_owned();
+        return home.to_string_lossy().into_owned();
     }
     ".".into()
 }

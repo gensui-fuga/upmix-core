@@ -401,6 +401,11 @@ fn run_auto(cli: &Cli, input: &Path, out_path: &Path, verbose: bool, t0: Instant
     if cli.stem_cache.is_none() && !cli.keep_stems {
         let _ = std::fs::remove_dir_all(&tmp);
     }
+    // `--keep-stems` 以前只把四轨留在临时目录里、一个字都不说，用户根本
+    // 不知道东西在哪。留在哪个目录必须打出来。
+    if cli.keep_stems && !cli.quiet {
+        eprintln!("[auto] stems kept in {}", tmp.display());
+    }
     if verbose || !cli.quiet {
         report(out_path, &mixed, t0);
     }
