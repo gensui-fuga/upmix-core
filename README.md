@@ -22,6 +22,7 @@
 |---|---|---|
 | Windows | `upmix-core-windows-x86_64.zip` | `upmix-gui.exe` / `upmix-core.exe` / `upmix-tui.exe` / `ffmpeg.exe` / `models/` |
 | Linux | `upmix-core-linux-x86_64.tar.gz` | `upmix-gui` / `upmix-core` / `upmix-tui` / `ffmpeg` / `models/` |
+| Linux（新界面） | `upmix-desktop-linux-x64.tar.gz` | `Upmix-linux-x64/Upmix` — Electron + Chromium Web 前端，内含 `upmix-core` / `ffmpeg` / `models/` |
 
 解压后**直接双击 `upmix-gui.exe`**（Windows）或 `./upmix-gui`（Linux）就能用。
 
@@ -29,6 +30,20 @@
 > 程序会自动找身边的 ffmpeg 来解码 mp3/m4a/ogg，并从这里加载分离模型——不联网。
 
 **系统要求**：Windows 8 及以上 / 主流 Linux 发行版；能跑 OpenGL 的显卡。内存建议 4GB+（自动模式跑模型比较吃内存）。
+
+### 新桌面界面（Electron · Linux）
+
+![六个主题](/docs/desktop-themes.jpg)
+
+- **六套主题**：和纸 / 素白 / 千禧 / 梦核 / 墨夜 / 霓虹，各自有独立的背景材质、光效和描边，不只是换强调色
+- **玻璃三档**：无 / 毛玻璃（真实 `backdrop-filter` blur + saturate）/ 液态玻璃（壁纸镜像层 + SVG `feDisplacementMap` 位移折射，标准 / 极致）
+- **莫奈取色**：壁纸或任意卡片图片取种子色 → Material Color Utilities 生成整套 M3 色板（primary / container / surface），可切亮暗
+- **卡片**：四张卡片各自可换背景图；液态玻璃下图片走折射镜片，悬浮立体阴影 + 鼠标跟随高光
+- **动效**：M3 Expressive 级弹簧（JS 解阻尼振子 → CSS `linear()`）：分段控件滑块指示器、底部 dock 胶囊、卡片/文件行错峰入场、开关弹簧、按钮按压弹性、页面切换模糊淡入、进度条流动
+- **接入**：调用 Rust `upmix-core`（快速 STFT / 自动分离），`--progress` JSON 进度、实时状态行、可取消；设置持久化到 `userData/settings.json`
+- 下载 `upmix-desktop-linux-x64.tar.gz`，解压后运行 `Upmix-linux-x64/Upmix`
+- 源码在 `desktop/`：`cd desktop && npm install && UPMIX_CORE=../target/release/upmix-core npm start`
+- 旧的 `upmix-gui`（egui）仍保留在包内
 
 ---
 
