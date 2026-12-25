@@ -167,22 +167,23 @@ function buildArgs(opts) {
   else if (opts.input) a.push(expandHome(opts.input));
   if (opts.outdir) a.push('--outdir', expandHome(opts.outdir));
   a.push('--mode', opts.mode === 'auto' ? 'auto' : 'fast');
+  // 数值参数统一用 --flag=value（负数的 -3 不会 clap 当成新选项）
   if (opts.mode === 'auto') {
     if (opts.keepStems) a.push('--keep-stems');
     if (opts.auto) {
-      a.push('--vocal-center', String(opts.auto.vocalCenter ?? 1));
-      a.push('--vocal-width', String(opts.auto.vocalWidth ?? 0.3));
-      a.push('--drum-center', String(opts.auto.drumCenter ?? 0.15));
-      a.push('--other-surround', String(opts.auto.otherSurround ?? 0.6));
-      a.push('--auto-lfe-gain-db', String(opts.auto.lfeGain ?? -3));
-      a.push('--auto-lfe-hz', String(opts.auto.lfeHz ?? 150));
+      a.push(`--vocal-center=${opts.auto.vocalCenter ?? 1}`);
+      a.push(`--vocal-width=${opts.auto.vocalWidth ?? 0.3}`);
+      a.push(`--drum-center=${opts.auto.drumCenter ?? 0.15}`);
+      a.push(`--other-surround=${opts.auto.otherSurround ?? 0.6}`);
+      a.push(`--auto-lfe-gain-db=${opts.auto.lfeGain ?? -3}`);
+      a.push(`--auto-lfe-hz=${opts.auto.lfeHz ?? 150}`);
     }
   } else if (opts.fast) {
-    a.push('--lfe-gain-db', String(opts.fast.lfeGain ?? -3));
-    a.push('--surround-gain-db', String(opts.fast.surGain ?? -3));
-    a.push('--surround-delay-ms', String(opts.fast.surDelay ?? 12));
-    a.push('--vocal-boost-db', String(opts.fast.vocal ?? 2));
-    a.push('--win-size', String(opts.fast.win ?? 4096));
+    a.push(`--lfe-gain-db=${opts.fast.lfeGain ?? -3}`);
+    a.push(`--surround-gain-db=${opts.fast.surGain ?? -3}`);
+    a.push(`--surround-delay-ms=${opts.fast.surDelay ?? 12}`);
+    a.push(`--vocal-boost-db=${opts.fast.vocal ?? 2}`);
+    a.push(`--win-size=${opts.fast.win ?? 4096}`);
   }
   if (opts.format) a.push('--format', opts.format);
   if (opts.progress) a.push('--progress');

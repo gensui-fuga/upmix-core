@@ -68,17 +68,17 @@ pub struct Cli {
     // ---- fast-mode tuning ----
     #[arg(long, default_value_t = 4096)]
     pub win_size: usize,
-    #[arg(long, default_value_t = -3.0)]
+    #[arg(long, default_value_t = -3.0, allow_negative_numbers = true)]
     pub lfe_gain_db: f64,
     #[arg(long, default_value_t = 150.0)]
     pub lfe_high_hz: f64,
-    #[arg(long, default_value_t = -3.0)]
+    #[arg(long, default_value_t = -3.0, allow_negative_numbers = true)]
     pub surround_gain_db: f64,
     #[arg(long, default_value_t = 12.0)]
     pub surround_delay_ms: f64,
     #[arg(long, default_value_t = 200.0)]
     pub surround_low_hz: f64,
-    #[arg(long, default_value_t = 2.0)]
+    #[arg(long, default_value_t = 2.0, allow_negative_numbers = true)]
     pub vocal_boost_db: f64,
     /// Headroom mode: peak | none | limiter.
     #[arg(long, default_value = "peak")]
@@ -100,7 +100,7 @@ pub struct Cli {
     #[arg(long, default_value_t = 0.60)]
     pub other_surround: f64,
     /// auto 模式：LFE 增益 dB（默认 -3）。
-    #[arg(long, default_value_t = -3.0)]
+    #[arg(long, default_value_t = -3.0, allow_negative_numbers = true)]
     pub auto_lfe_gain_db: f64,
     /// auto 模式：LFE 分频 Hz（默认 150）。
     #[arg(long, default_value_t = 150.0)]

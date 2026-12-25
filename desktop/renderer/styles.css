@@ -187,12 +187,11 @@ html[data-theme="neon"] {
 #wallpaper {
   position: fixed; inset: 0; z-index: 0;
   background-size: cover; background-position: center;
+  background-color: rgb(var(--page-rgb));
   background-image:
-    radial-gradient(520px 420px at 12% 4%, rgba(104, 153, 255, .95), transparent 62%),
-    radial-gradient(480px 420px at 88% 10%, rgba(255, 168, 214, .82), transparent 60%),
-    radial-gradient(520px 520px at 82% 92%, rgba(118, 226, 214, .78), transparent 60%),
-    radial-gradient(440px 380px at 8% 92%, rgba(255, 214, 162, .82), transparent 58%),
-    linear-gradient(160deg, #eef3ff 0%, #f7ecff 38%, #ffeeef 68%, #e9fbf6 100%);
+    radial-gradient(1100px 620px at 88% -12%, rgba(var(--accent-rgb), .13), transparent 62%),
+    radial-gradient(760px 520px at -8% -6%, rgba(var(--accent-rgb), .06), transparent 58%),
+    linear-gradient(180deg, rgba(var(--surface-rgb), .5), rgba(var(--surface-rgb), 0) 42%);
   transform: scale(1.03);
   transition: opacity var(--dur-mid) var(--ease);
 }
