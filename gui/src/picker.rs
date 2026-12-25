@@ -153,6 +153,9 @@ pub struct Picker {
     /// 列出所有文件，而不是只列认识的音频扩展名——核心那边任何格式都能吃
     /// （其余交给自带 ffmpeg），选择器没理由替它把关。
     show_all: bool,
+    /// Windows 盘符按钮。`show()` 每帧都会跑，盘符不会变——不能在渲染循环里
+    /// 每帧对 A–Z 各做一次 `is_dir()` stat。
+    drives: Vec<PathBuf>,
 }
 
 impl Picker {
@@ -178,6 +181,7 @@ impl Picker {
             listed: None,
             show_hidden: false,
             show_all: false,
+            drives: drives(),
         };
         me.sync_typed();
         me
@@ -282,6 +286,10 @@ impl Picker {
             .default_size([640.0, 480.0])
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
+                // Esc 关掉：这个窗口没有标题栏关闭按钮，以前只能点「取消」。
+                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    action = PickAction::Cancel;
+                }
                 // ---- 导航 ----
                 // cwd 单独放在下面一行：路径一长就会把按钮挤到看不见的地方。
                 let at_root = self.cwd.parent().is_none();
@@ -296,9 +304,9 @@ impl Picker {
                         nav = Some(home_dir());
                     }
                     if cfg!(windows) {
-                        for d in drives() {
+                        for d in &self.drives {
                             if ui.button(d.display().to_string()).clicked() {
-                                nav = Some(d);
+                                nav = Some(d.clone());
                             }
                         }
                     } else if ui.button("根目录").clicked() {
@@ -350,6 +358,21 @@ impl Picker {
                         refresh = true;
                     }
                 });
+                if !self.dir_mode {
+                    ui.horizontal(|ui| {
+                        if ui.button("全选").clicked() {
+                            self.chosen.extend(files.iter().cloned());
+                        }
+                        if ui.button("清空").clicked() {
+                            self.chosen.clear();
+                        }
+                        ui.label(
+                            RichText::new(format!("已选 {} 个", self.chosen.len()))
+                                .size(12.0)
+                                .color(t.ink3),
+                        );
+                    });
+                }
 
                 if let Some(e) = &self.err {
                     ui.label(RichText::new(e).color(t.danger));
@@ -379,8 +402,10 @@ impl Picker {
                                     let d = &dirs[i];
                                     let name =
                                         d.file_name().unwrap_or_default().to_string_lossy();
-                                    if ui.selectable_label(false, format!("📁 {name}")).clicked()
-                                    {
+                                    let resp = ui
+                                        .selectable_label(false, format!("📁 {name}"))
+                                        .on_hover_text(d.display().to_string());
+                                    if resp.clicked() {
                                         nav = Some(d.clone());
                                     }
                                 } else {
@@ -390,7 +415,10 @@ impl Picker {
                                     let on = self.chosen.contains(f);
                                     let label =
                                         format!("{} {name}", if on { "☑" } else { "☐" });
-                                    if ui.selectable_label(on, label).clicked() {
+                                    let resp = ui
+                                        .selectable_label(on, label)
+                                        .on_hover_text(f.display().to_string());
+                                    if resp.clicked() {
                                         if on {
                                             self.chosen.remove(f);
                                         } else {

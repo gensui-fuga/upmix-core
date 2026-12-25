@@ -101,11 +101,31 @@ impl App {
     fn poll(&mut self) {
         let Some(rx) = &self.rx else { return };
         let mut done = None;
-        while let Ok(m) = rx.try_recv() {
-            match m {
-                Msg::Progress(a, b) => self.progress = if b > 0 { a as f32 / b as f32 } else { 0.0 },
-                Msg::Done(r) => done = Some(r),
+        let mut worker_died = false;
+        loop {
+            match rx.try_recv() {
+                Ok(Msg::Progress(a, b)) => {
+                    self.progress = if b > 0 { a as f32 / b as f32 } else { 0.0 }
+                }
+                Ok(Msg::Done(r)) => done = Some(r),
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    worker_died = true;
+                    break;
+                }
             }
+        }
+        if worker_died && done.is_none() {
+            // worker 线程 panic 时 tx 被 drop。旧代码的 `while let Ok(..)` 会把
+            // 「暂时没消息」和「发送端已断开」一起吞掉：done 永远是 None、
+            // running 永远是 true，进度条停在原地，Enter 再也点不了。
+            // GUI 的 poll() 之前踩过同一个坑，这边当时漏了。
+            self.running = false;
+            self.rx = None;
+            self.started = None;
+            self.status =
+                "后台线程异常退出（处理这个文件时 panic）。按 Enter 重试，或换个文件。".to_owned();
+            return;
         }
         if let Some(r) = done {
             self.running = false;
@@ -190,7 +210,7 @@ fn ui(frame: &mut Frame, app: &App) {
     );
 
     frame.render_widget(
-        Paragraph::new("Tab/↑↓ select · ←→ adjust · Enter start · r rescan? · q quit"),
+        Paragraph::new("Tab/↑↓ select · ←→ adjust · Enter start · q quit"),
         chunks[4],
     );
 }
@@ -231,12 +251,18 @@ fn run(term: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App) -> anyh
                         app.sel = (app.sel + app.params.len() - 1) % app.params.len();
                     }
                     KeyCode::Left => {
-                        let p = &mut app.params[app.sel];
-                        p.value = (p.value - p.step).max(p.min);
+                        // 运行中锁住调节：这轮任务用的是启动时的快照，此时改数值
+                        // 只会让界面显示的和实际跑的对不上。
+                        if !app.running {
+                            let p = &mut app.params[app.sel];
+                            p.value = (p.value - p.step).max(p.min);
+                        }
                     }
                     KeyCode::Right => {
-                        let p = &mut app.params[app.sel];
-                        p.value = (p.value + p.step).min(p.max);
+                        if !app.running {
+                            let p = &mut app.params[app.sel];
+                            p.value = (p.value + p.step).min(p.max);
+                        }
                     }
                     KeyCode::Enter => {
                         if !app.running {
