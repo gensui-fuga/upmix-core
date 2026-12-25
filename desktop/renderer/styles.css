@@ -4,8 +4,14 @@
    ============================================================ */
 @font-face {
   font-family: 'UISans';
-  src: url('../assets/NotoSansSC-subset.otf') format('opentype');
-  font-weight: 100 900;
+  src: url('../assets/LXGWBright-Regular.ttf') format('truetype');
+  font-weight: 300 500;
+  font-display: block;
+}
+@font-face {
+  font-family: 'UISans';
+  src: url('../assets/LXGWBright-Medium.ttf') format('truetype');
+  font-weight: 600 900;
   font-display: block;
 }
 @font-face {
@@ -189,8 +195,9 @@ html[data-theme="neon"] {
   background-size: cover; background-position: center;
   background-color: rgb(var(--page-rgb));
   background-image:
-    radial-gradient(1100px 620px at 88% -12%, rgba(var(--accent-rgb), .13), transparent 62%),
-    radial-gradient(760px 520px at -8% -6%, rgba(var(--accent-rgb), .06), transparent 58%),
+    radial-gradient(1000px 620px at 88% -10%, rgba(var(--accent-rgb), .24), transparent 62%),
+    radial-gradient(760px 560px at -10% 2%, rgba(var(--accent-rgb), .13), transparent 58%),
+    radial-gradient(820px 560px at 50% 116%, rgba(var(--accent-rgb), .11), transparent 60%),
     linear-gradient(180deg, rgba(var(--surface-rgb), .5), rgba(var(--surface-rgb), 0) 42%);
   transform: scale(1.03);
   transition: opacity var(--dur-mid) var(--ease);
