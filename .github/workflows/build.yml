@@ -337,7 +337,15 @@ jobs:
           RUSTFLAGS: "-C target-cpu=x86-64-v2"
         # 和 linux 侧一样用 --locked：Windows 也得按锁文件里的版本编，
         # 否则同一个 tag 在两个平台上解析出的依赖可能不是同一套。
-        run: cargo build --release --locked
+        run: |
+          # ort-sys 2.0.0-rc.11 的 copy-dylibs 在 Windows 上依次往
+          # target\release、target\release\examples、target\release\deps 三处放
+          # ONNX Runtime 的 DLL。后两个目录不存在时 symlink 失败 → 回退到
+          # fs::copy(...).unwrap() → panic（dynamic_link.rs:42，NotFound）。
+          # 它假设这些目录已存在，而 cargo 不保证建 examples。2026-12-25
+          # rust-cache 失效、从零重编 ort-sys 时第一次踩到。先建好再编。
+          New-Item -ItemType Directory -Force -Path target/release/examples,target/release/deps | Out-Null
+          cargo build --release --locked
 
       - name: 取静态 ffmpeg（随包分发）
         shell: pwsh
