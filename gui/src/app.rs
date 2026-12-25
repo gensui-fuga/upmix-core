@@ -25,9 +25,43 @@ enum Mode {
     Auto,
 }
 
+/// 玻璃材质——照着 FlClash 的液态玻璃开关 + 毛玻璃味做的四档。
+/// 无 = 不透明平面；毛玻璃 = 半透明 + 背景模糊感（无高光）；液态玻璃 = 再加
+/// 顶部高光 + 边缘亮线 + 悬浮阴影；极致 = 更通透 + 一层顶部柔光。
+#[derive(PartialEq, Clone, Copy)]
+enum GlassMode {
+    None,
+    Frosted,
+    Liquid,
+    Ultra,
+}
+
+impl GlassMode {
+    fn id(self) -> &'static str {
+        match self {
+            GlassMode::None => "none",
+            GlassMode::Frosted => "frosted",
+            GlassMode::Liquid => "liquid",
+            GlassMode::Ultra => "ultra",
+        }
+    }
+    fn from_id(s: &str) -> Self {
+        match s.trim() {
+            "none" => GlassMode::None,
+            "frosted" => GlassMode::Frosted,
+            "liquid" => GlassMode::Liquid,
+            "ultra" => GlassMode::Ultra,
+            // 旧配置没有这个键，或旧版 "standard" → 液态玻璃
+            _ => GlassMode::Liquid,
+        }
+    }
+}
+
 enum Msg {
     Progress(usize, usize),
     Stage(String),
+    /// 不影响主产物、但需要让用户知道的事（例如 stems 没写成）。
+    Warn(String),
     Done(Result<PathBuf, String>),
 }
 
@@ -88,8 +122,26 @@ pub struct App {
     wallpaper_msg: Option<String>,
     /// 材质卡片的透明度 0.0–1.0（仅对有材质层的主题生效）。
     card_alpha: f32,
+    /// 玻璃材质：无 / 毛玻璃 / 液态玻璃 / 极致。
+    glass: GlassMode,
+    /// 莫奈取色：开启后壁纸/卡片图片的种子色决定强调色。
+    monet: bool,
+    /// 从当前壁纸里取出的种子色。
+    wallpaper_seed: Option<egui::Color32>,
+    /// 四张卡片（0 音源 / 1 模式 / 2 参数 / 3 运行）的自定义图片路径。
+    card_img_paths: [String; 4],
+    /// 四张卡片图片加载后的纹理。
+    card_imgs: [Option<egui::TextureHandle>; 4],
+    /// 上一次尝试加载的路径（避免每帧重试）。
+    card_img_loaded: [String; 4],
+    /// 卡片图加载失败原因（设置页显示）。
+    card_img_err: [Option<String>; 4],
+    /// 卡片图片里取出的种子色（Monet 来源之一）。
+    card_seed: Option<egui::Color32>,
+    /// 本轮运行里不影响成功与否的警告（结束后并入状态文字）。
+    warnings: Vec<String>,
     /// 上次已写入配置的组合，避免每帧落盘。
-    last_saved: Option<(String, [u8; 4], u8)>,
+    last_saved: Option<(String, [u8; 4], u8, u8, bool, [String; 4])>,
     /// 应用内文件 / 目录选择器。`Some` 时弹窗（不调外部文件管理器）。
     picker: Option<crate::picker::Picker>,
 
@@ -149,6 +201,15 @@ impl App {
             wallpaper_path: String::new(),
             wallpaper_msg: None,
             card_alpha,
+            glass: GlassMode::Liquid,
+            monet: true,
+            wallpaper_seed: None,
+            card_img_paths: std::array::from_fn(|_| String::new()),
+            card_imgs: std::array::from_fn(|_| None),
+            card_img_loaded: std::array::from_fn(|_| String::new()),
+            card_img_err: std::array::from_fn(|_| None),
+            card_seed: None,
+            warnings: Vec::new(),
             last_saved: None,
             picker: None,
             status: "选择一首歌，然后开始。".into(),
@@ -160,7 +221,7 @@ impl App {
             started: None,
         };
         // 读上次的主题 / 强调色 / 透明度。
-        if let Some((id, accent, alpha)) = load_config() {
+        if let Some((id, accent, alpha, glass, monet, paths)) = load_config() {
             app.set_theme_by_id(&id);
             if let Some(a) = accent {
                 app.accent = egui::Color32::from_rgba_unmultiplied(a[0], a[1], a[2], a[3]);
@@ -168,10 +229,16 @@ impl App {
             if let Some(v) = alpha {
                 app.card_alpha = v.clamp(0.0, 1.0);
             }
+            app.glass = GlassMode::from_id(&glass);
+            app.monet = monet;
+            app.card_img_paths = paths.clone();
             app.last_saved = Some((
                 id,
                 app.accent.to_srgba_unmultiplied(),
                 (app.card_alpha * 255.0) as u8,
+                app.glass as u8,
+                app.monet,
+                paths,
             ));
         }
         app
@@ -194,6 +261,43 @@ impl App {
         files.dedup();
         self.files = files;
         self.selected = prev.and_then(|p| self.files.iter().position(|f| *f == p));
+    }
+
+    /// 加载/刷新四张卡片的自定义背景图（路径变了才重新解码），并把第一张卡片
+    /// 图片的种子色并入莫奈取色。
+    fn sync_card_images(&mut self, ctx: &egui::Context) {
+        let mut new_seed = false;
+        for i in 0..4 {
+            let p = self.card_img_paths[i].trim().to_string();
+            if self.card_img_loaded[i] == p {
+                continue;
+            }
+            self.card_img_loaded[i] = p.clone();
+            if p.is_empty() {
+                self.card_imgs[i] = None;
+                self.card_img_err[i] = None;
+                continue;
+            }
+            match theme::load_card_image(ctx, &expand(&p)) {
+                Ok((tex, seed)) => {
+                    self.card_imgs[i] = Some(tex);
+                    self.card_img_err[i] = None;
+                    if self.card_seed.is_none() {
+                        self.card_seed = Some(seed);
+                        new_seed = true;
+                    }
+                }
+                Err(e) => {
+                    self.card_imgs[i] = None;
+                    self.card_img_err[i] = Some(e);
+                }
+            }
+        }
+        if new_seed && self.monet {
+            if let Some(s) = self.card_seed {
+                self.accent = theme::monet_accent(s, self.theme.dark);
+            }
+        }
     }
 
     fn fast_config(&self) -> UpmixConfig {
@@ -231,6 +335,7 @@ impl App {
         self.running = true;
         self.progress = 0.0;
         self.status_ok = None;
+        self.warnings.clear();
         self.started = Some(Instant::now());
 
         match self.mode {
@@ -281,7 +386,12 @@ impl App {
                     self.progress = if b > 0 { a as f32 / b as f32 } else { 0.0 };
                     self.indeterminate = false;
                 }
-                Ok(Msg::Stage(s)) => self.status = s,
+                Ok(Msg::Stage(s)) => {
+                    self.status = s;
+                    // 阶段文字不是成功/失败结论，别继承上一轮的颜色。
+                    self.status_ok = None;
+                }
+                Ok(Msg::Warn(s)) => self.warnings.push(s),
                 Ok(Msg::Done(r)) => done = Some(r),
                 Err(std::sync::mpsc::TryRecvError::Empty) => break,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -338,9 +448,20 @@ impl App {
                     self.status_ok = Some(false);
                 }
                 Err(e) => {
-                    self.status = format!("失败：{e}");
+                    // 「全部失败：…」不再套一层「失败：」，并统一带耗时。
+                    let text = if e.starts_with("全部失败") {
+                        e
+                    } else {
+                        format!("失败：{e}")
+                    };
+                    self.status = format!("{text} · {secs:.1}s");
                     self.status_ok = Some(false);
                 }
+            }
+            if !self.warnings.is_empty() {
+                self.status
+                    .push_str(&format!("；警告：{}", self.warnings.join("；")));
+                self.warnings.clear();
             }
             // 重扫但保留选中与手动加入的文件。旧代码在这里 `selected = None`
             // 且直接用 scan_dir 覆盖 files：手动选进来的歌一跑完就消失了。
@@ -362,14 +483,26 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll();
+        self.sync_card_images(ui.ctx());
         if self.running {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(80));
         }
+        // 液态玻璃档位写入主题：Card::show / layered() 用它决定是否叠高光与半透明。
+        self.theme.glass = self.glass as u8;
         // 透明度可调：保留卡片原色（霓虹是紫的），只改 alpha。
-        if self.theme.layered() {
+        // 玻璃档位再把 alpha 压一档（标准 0.92 / 极致 0.78）；「无」= 预设值。
+        if self.theme.layered() || self.glass != GlassMode::None {
             let [r, g, b, _] = self.theme.card.to_srgba_unmultiplied();
-            let a = (self.card_alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
+            let glass_f = match self.glass {
+            GlassMode::None => 1.0,
+            GlassMode::Frosted => 0.82,
+            GlassMode::Liquid => 0.88,
+            GlassMode::Ultra => 0.76,
+            };
+            let a = (self.card_alpha.clamp(0.0, 1.0) * glass_f * 255.0)
+                .round()
+                .clamp(0.0, 255.0) as u8;
             self.theme.card = egui::Color32::from_rgba_unmultiplied(r, g, b, a);
         }
         theme::apply(ui.ctx(), &self.theme, self.accent);
@@ -388,26 +521,29 @@ impl eframe::App for App {
                 .map(|f| f.path().to_path_buf())
                 .collect()
         });
-        for p in &dropped {
-            if p.is_dir() {
-                self.indir = p.to_string_lossy().into_owned();
-                self.manual.clear();
-                self.selected = None;
-                self.rescan();
-                self.status = format!("音源目录：{}（{} 首）", self.indir, self.files.len());
-                self.status_ok = None;
-            } else if upmix_core::fileio::is_input_path(p) {
-                if !self.manual.iter().any(|m| m == p) {
-                    self.manual.push(p.clone());
+        // 运行中忽略拖入：三张卡片已 disable，拖放不能绕过去改音源/状态。
+        if !self.running {
+            for p in &dropped {
+                if p.is_dir() {
+                    self.indir = p.to_string_lossy().into_owned();
+                    self.manual.clear();
+                    self.selected = None;
+                    self.rescan();
+                    self.status = format!("音源目录：{}（{} 首）", self.indir, self.files.len());
+                    self.status_ok = None;
+                } else if upmix_core::fileio::is_input_path(p) {
+                    if !self.manual.iter().any(|m| m == p) {
+                        self.manual.push(p.clone());
+                    }
+                    self.rescan();
+                    if let Some(i) = self.files.iter().position(|f| f == p) {
+                        self.selected = Some(i);
+                    }
+                    self.status = format!("已加入：{}", file_name(p));
+                    self.status_ok = None;
+                } else {
+                    self.set_wallpaper(ui.ctx(), p);
                 }
-                self.rescan();
-                if let Some(i) = self.files.iter().position(|f| f == p) {
-                    self.selected = Some(i);
-                }
-                self.status = format!("已加入：{}", file_name(p));
-                self.status_ok = None;
-            } else {
-                self.set_wallpaper(ui.ctx(), p);
             }
         }
 
@@ -419,10 +555,20 @@ impl eframe::App for App {
             self.theme.id.to_string(),
             self.accent.to_srgba_unmultiplied(),
             (self.card_alpha * 255.0) as u8,
+            self.glass as u8,
+            self.monet,
+            self.card_img_paths.clone(),
         );
         let dragging = ui.ctx().input(|i| i.pointer.primary_down());
         if self.last_saved.as_ref() != Some(&sig) && !dragging {
-            save_config(self.theme.id, self.accent, self.card_alpha);
+            save_config(
+                self.theme.id,
+                self.accent,
+                self.card_alpha,
+                self.glass.id(),
+                self.monet,
+                &self.card_img_paths,
+            );
             self.last_saved = Some(sig);
         }
 
@@ -490,7 +636,7 @@ impl App {
         let running = self.running;
 
         // mode
-        theme::card(&self.theme).show(ui, |ui| {
+        theme::card_img(&self.theme, self.card_imgs[1].clone()).show(ui, |ui| {
             if running {
                 ui.disable();
             }
@@ -512,7 +658,7 @@ impl App {
         ui.add_space(12.0);
 
         // source
-        theme::card(&self.theme).show(ui, |ui| {
+        theme::card_img(&self.theme, self.card_imgs[0].clone()).show(ui, |ui| {
             if running {
                 ui.disable();
             }
@@ -621,7 +767,7 @@ impl App {
         ui.add_space(12.0);
 
         // params
-        theme::card(&self.theme).show(ui, |ui| {
+        theme::card_img(&self.theme, self.card_imgs[2].clone()).show(ui, |ui| {
             if running {
                 ui.disable();
             }
@@ -736,7 +882,7 @@ impl App {
         ui.add_space(12.0);
 
         // run
-        theme::card(&self.theme).show(ui, |ui| {
+        theme::card_img(&self.theme, self.card_imgs[3].clone()).show(ui, |ui| {
             ui.set_width(ui.available_width());
             let enabled = !self.running && self.match_selected();
             let btn = ui.add_enabled(
@@ -751,6 +897,32 @@ impl App {
                 .min_size(egui::vec2(ui.available_width(), 44.0)),
             );
             let pressed = btn.clicked();
+            // 悬停/按下用透明度过渡（120ms / 80ms），只改绘制不改布局——命中区
+            // 仍按静止尺寸算（借鉴 prism_ui 的 ElasticPress 思路，不自绘几何）。
+            if enabled {
+                let hover_t = ui
+                    .ctx()
+                    .animate_bool_with_time(egui::Id::new("upmix_start_hover"), btn.hovered(), 0.12);
+                if hover_t > 0.0 {
+                    ui.painter().rect_filled(
+                        btn.rect,
+                        egui::CornerRadius::same(10),
+                        egui::Color32::from_rgba_unmultiplied(255, 255, 255, (hover_t * 22.0) as u8),
+                    );
+                }
+                let press_t = ui.ctx().animate_bool_with_time(
+                    egui::Id::new("upmix_start_press"),
+                    btn.is_pointer_button_down_on(),
+                    0.08,
+                );
+                if press_t > 0.0 {
+                    ui.painter().rect_filled(
+                        btn.rect,
+                        egui::CornerRadius::same(10),
+                        egui::Color32::from_rgba_unmultiplied(0, 0, 0, (press_t * 28.0) as u8),
+                    );
+                }
+            }
             // 禁用按钮默认点了毫无反应。把「为什么不能点」写在悬停提示里。
             let why = if self.running {
                 "任务正在运行，等这一轮跑完"
@@ -778,7 +950,13 @@ impl App {
                 if self.indeterminate {
                     ui.add(egui::ProgressBar::new(1.0).animate(true).text("分离中…"));
                 } else {
-                    ui.add(egui::ProgressBar::new(self.progress).show_percentage());
+                    // 进度条平滑跟随（180ms），不会一格格跳。
+                    let shown = ui.ctx().animate_value_with_time(
+                        egui::Id::new("upmix_progress_anim"),
+                        self.progress.clamp(0.0, 1.0),
+                        0.18,
+                    );
+                    ui.add(egui::ProgressBar::new(shown).show_percentage());
                 }
             }
             ui.add_space(6.0);
@@ -796,7 +974,12 @@ impl App {
         });
     }
 
-    /// 按 id 切换主题（washi/millennium/neon/dream/ink/plain），切换后立即落盘。
+    /// 按 id 切换主题（washi/millennium/neon/dream/ink/plain）。
+    ///
+    /// **不写盘**：只改内存；落盘交给 ui() 里带拖动节流的统一保存。旧版在这里
+    /// 直接 persist()：启动时先读配置 → set_theme_by_id 把主题预设的强调色/
+    /// 透明度写回磁盘 → App::new 才把自定义值赋回内存，磁盘上留下的是默认值，
+    /// 下次启动自定义强调色/透明度就丢了。
     pub fn set_theme_by_id(&mut self, id: &str) -> bool {
         for (i, t) in theme::presets().iter().enumerate() {
             if t.id == id {
@@ -804,46 +987,83 @@ impl App {
                 self.theme = t.clone();
                 self.accent = t.accent;
                 self.card_alpha = t.card.to_srgba_unmultiplied()[3] as f32 / 255.0;
-                self.persist();
+                if self.monet {
+                    if let Some(s) = self.wallpaper_seed {
+                        self.accent = theme::monet_accent(s, t.dark);
+                    }
+                }
                 return true;
             }
         }
         false
     }
 
-    /// 把当前主题 / 强调色 / 透明度写进配置。
-    pub fn persist(&mut self) {
-        save_config(self.theme.id, self.accent, self.card_alpha);
+    /// 把当前主题/强调色/透明度/玻璃档位/莫奈开关记为「已保存」而不写盘。
+    /// 给启动时的环境变量覆盖（UPMIX_THEME / UPMIX_WALLPAPER）用：它们只应影响本次运行。
+    pub fn pin_current_as_saved(&mut self) {
         self.last_saved = Some((
             self.theme.id.to_string(),
             self.accent.to_srgba_unmultiplied(),
             (self.card_alpha * 255.0) as u8,
+            self.glass as u8,
+            self.monet,
+            self.card_img_paths.clone(),
         ));
+    }
+
+    /// 把当前主题 / 强调色 / 透明度写进配置。
+    pub fn persist(&mut self) {
+        save_config(
+            self.theme.id,
+            self.accent,
+            self.card_alpha,
+            self.glass.id(),
+            self.monet,
+            &self.card_img_paths,
+        );
+        self.pin_current_as_saved();
     }
 
     /// 把应用内选择器的结果写回对应字段。
     fn apply_pick(&mut self, target: PickTarget, out: PickOutcome) {
+        // 任务运行中忽略选择器结果：否则会绕过三张卡片的 disable 改掉列表/选中/状态。
+        if self.running {
+            return;
+        }
         match (target, out) {
             (PickTarget::Files, PickOutcome::Files(paths)) => {
                 // 手动选的文件记进 manual：它们未必在 indir 目录里，rescan 时
                 // 不能像以前那样被 scan_dir 的结果直接覆盖掉。
-                let n = paths.len();
+                let total = paths.len();
+                let mut added: Vec<PathBuf> = Vec::new();
                 for p in paths {
                     if !self.manual.iter().any(|m| m == &p) {
-                        self.manual.push(p);
+                        self.manual.push(p.clone());
+                        added.push(p);
                     }
                 }
                 self.rescan();
-                if n > 1 && !self.batch {
+                let n_added = added.len();
+                if !self.batch && n_added == 1 {
+                    // 只选了一首就直接选中它（与拖入单个文件一致）；否则开始按钮
+                    // 仍是灰的、或仍指向旧歌。
+                    if let Some(i) = self.files.iter().position(|f| *f == added[0]) {
+                        self.selected = Some(i);
+                    }
+                }
+                if n_added > 1 && !self.batch {
                     // 一次选多个文件，目的通常就是全部处理。不自动勾上的话，
                     // 没选中单项时「开始」按钮还是灰的，用户得自己再找复选框。
                     self.batch = true;
                     self.status = format!(
-                        "已加入 {n} 个文件，自动勾选「批量处理列表全部」（共 {} 首）",
+                        "已加入 {n_added} 个文件，自动勾选「批量处理列表全部」（共 {} 首）",
                         self.files.len()
                     );
+                } else if n_added == 0 {
+                    self.status = format!("这 {total} 个文件已经在列表里了");
                 } else {
-                    self.status = format!("已加入 {n} 个文件，列表共 {} 首", self.files.len());
+                    self.status =
+                        format!("已加入 {n_added} 个文件，列表共 {} 首", self.files.len());
                 }
                 self.status_ok = None;
             }
@@ -866,7 +1086,7 @@ impl App {
 
     pub fn set_wallpaper(&mut self, ctx: &egui::Context, path: &Path) {
         match theme::load_wallpaper(ctx, path) {
-            Ok(tex) => {
+            Ok((tex, seed)) => {
                 let name = path
                     .file_name()
                     .and_then(|n| n.to_str())
@@ -874,7 +1094,15 @@ impl App {
                     .to_string();
                 self.wallpaper = Some(tex);
                 self.wallpaper_path = path.to_string_lossy().into_owned();
-                self.wallpaper_msg = Some(format!("壁纸已加载：{name}"));
+                self.wallpaper_seed = Some(seed);
+                if self.monet {
+                    self.accent = theme::monet_accent(seed, self.theme.dark);
+                }
+                self.wallpaper_msg = Some(if self.monet {
+                    format!("壁纸已加载：{name}（Monet 取色已应用到强调色）")
+                } else {
+                    format!("壁纸已加载：{name}")
+                });
             }
             Err(e) => {
                 self.wallpaper_msg = Some(format!("加载失败：{e}"));
@@ -899,6 +1127,11 @@ impl App {
                         self.theme = t.clone();
                         self.accent = t.accent;
                         self.card_alpha = t.card.to_srgba_unmultiplied()[3] as f32 / 255.0;
+                        if self.monet {
+                            if let Some(s) = self.wallpaper_seed {
+                                self.accent = theme::monet_accent(s, t.dark);
+                            }
+                        }
                         dirty = true;
                     }
                 }
@@ -938,15 +1171,97 @@ impl App {
                 }
             }
             ui.add_space(4.0);
+            // ---- 玻璃材质：无 / 毛玻璃 / 液态玻璃 / 极致 ----
+            ui.label(RichText::new("玻璃材质").color(self.theme.ink2));
+            ui.add_space(2.0);
+            ui.horizontal_wrapped(|ui| {
+                for (m, label) in [
+                    (GlassMode::None, "无"),
+                    (GlassMode::Frosted, "毛玻璃"),
+                    (GlassMode::Liquid, "液态玻璃"),
+                    (GlassMode::Ultra, "极致"),
+                ] {
+                    if ui.selectable_label(self.glass == m, label).clicked() {
+                        self.glass = m;
+                        dirty = true;
+                    }
+                }
+            });
             ui.label(
-                RichText::new("千禧：银色铬金属 + 虹彩扫光。霓虹：黑紫底 + 发光描边。梦核：粉彩柔光、朦胧。三者都可用下面的壁纸增强。")
+                RichText::new("毛玻璃：半透明卡片 + 背景模糊感；液态玻璃：再加顶部高光、边缘亮线与悬浮阴影；极致更通透。无 = 平面不透明。")
+                    .size(12.0)
+                    .color(self.theme.ink3),
+            );
+            ui.add_space(6.0);
+            // ---- 莫奈取色（Material You Monet）：从壁纸/卡片图片挑种子色派生强调色 ----
+            if ui
+                .checkbox(&mut self.monet, "莫奈取色（Monet）")
+                .on_hover_text("Material You 的做法：从壁纸和卡片图片里挑主色，派生出强调色")
+                .changed()
+            {
+                if self.monet {
+                    if let Some(s) = self.wallpaper_seed {
+                        self.accent = theme::monet_accent(s, self.theme.dark);
+                    }
+                } else {
+                    self.accent = self.theme.accent;
+                }
+                dirty = true;
+            }
+            if let Some(seed) = self.card_seed.or(self.wallpaper_seed) {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("种子色").size(12.0).color(self.theme.ink3));
+                    let (rect, _) =
+                        ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
+                    ui.painter().rect_filled(rect, 4.0, seed);
+                });
+            }
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("素白 = Google 风（蓝白灰 + 蓝强调色）；和纸 = 暖纸 + 朱红；千禧：银色铬金属；霓虹：黑紫底 + 发光描边；梦核：粉彩柔光；墨夜：深灰暗色。都可用下面的壁纸增强。")
                     .size(12.0)
                     .color(self.theme.ink3),
             );
         });
         if dirty {
-            self.persist();
+            // 不在这里写盘：清掉 last_saved，让 ui() 顶部的统一保存（带
+            // 「拖动中不写、松手补一次」节流）负责，避免拖滑块每帧 fs::write。
+            self.last_saved = None;
         }
+
+        ui.add_space(12.0);
+
+        // 每张卡片的自定义背景图（本地图片路径，留空 = 不使用）。
+        theme::card(&self.theme).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new("卡片自定义图片").size(16.0).color(self.theme.ink));
+            ui.add_space(2.0);
+            theme::hairline(ui, &self.theme);
+            ui.add_space(6.0);
+            for (i, name) in ["音源", "模式", "参数", "运行"].iter().enumerate() {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(*name).color(self.theme.ink2).size(13.0));
+                    let w = (ui.available_width() - 6.0).max(120.0);
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.card_img_paths[i])
+                            .hint_text("本地图片路径，留空 = 不使用")
+                            .desired_width(w),
+                    );
+                });
+                if let Some(e) = &self.card_img_err[i] {
+                    ui.label(
+                        RichText::new(format!("加载失败：{e}"))
+                            .size(12.0)
+                            .color(self.theme.danger),
+                    );
+                }
+            }
+            ui.label(
+                RichText::new("每张卡片可单独换图；图片主色也会进入莫奈取色。卡片悬浮：双层阴影 + 顶部高光 + 边缘亮线。")
+                    .size(12.0)
+                    .color(self.theme.ink3),
+            );
+        });
 
         ui.add_space(12.0);
 
@@ -1225,17 +1540,27 @@ fn stems_cache_dir() -> PathBuf {
 
 fn config_path() -> Option<PathBuf> {
     let base = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("APPDATA").map(PathBuf::from))
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
+        .or_else(|| {
+            std::env::var_os("APPDATA")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        })
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+        .or_else(|| std::env::var_os("USERPROFILE").map(|h| PathBuf::from(h).join(".config")))?;
     Some(base.join("upmix-gui").join("config.txt"))
 }
 
-fn load_config() -> Option<(String, Option<[u8; 4]>, Option<f32>)> {
+/// 读配置：主题 id、强调色、透明度、玻璃材质、莫奈开关、四张卡片图片。
+fn load_config() -> Option<(String, Option<[u8; 4]>, Option<f32>, String, bool, [String; 4])> {
     let txt = std::fs::read_to_string(config_path()?).ok()?;
     let mut theme = String::new();
     let mut accent: Option<[u8; 4]> = None;
     let mut alpha: Option<f32> = None;
+    let mut glass = String::new();
+    let mut monet = true;
+    let mut card_imgs: [String; 4] = std::array::from_fn(|_| String::new());
     for line in txt.lines() {
         let Some((k, v)) = line.split_once('=') else {
             continue;
@@ -1252,23 +1577,47 @@ fn load_config() -> Option<(String, Option<[u8; 4]>, Option<f32>)> {
                 }
             }
             "card_alpha" => alpha = v.parse().ok(),
-            _ => {}
+            "liquid_glass" => glass = v.to_string(),
+            "monet" => monet = v != "0" && v != "false",
+            other => {
+                if let Some(idx) = other.strip_prefix("card_img_") {
+                    if let Ok(i) = idx.parse::<usize>() {
+                        if i < 4 {
+                            card_imgs[i] = v.to_string();
+                        }
+                    }
+                }
+            }
         }
     }
     if theme.is_empty() {
         None
     } else {
-        Some((theme, accent, alpha))
+        Some((theme, accent, alpha, glass, monet, card_imgs))
     }
 }
 
-fn save_config(theme_id: &str, accent: egui::Color32, alpha: f32) {
+fn save_config(
+    theme_id: &str,
+    accent: egui::Color32,
+    alpha: f32,
+    glass: &str,
+    monet: bool,
+    card_imgs: &[String; 4],
+) {
     let Some(p) = config_path() else { return };
     if let Some(dir) = p.parent() {
         std::fs::create_dir_all(dir).ok();
     }
     let [r, g, b, a] = accent.to_srgba_unmultiplied();
-    let body = format!("theme={theme_id}\naccent={r},{g},{b},{a}\ncard_alpha={alpha}\n");
+    let body = format!(
+        "theme={theme_id}\naccent={r},{g},{b},{a}\ncard_alpha={alpha}\nliquid_glass={glass}\nmonet={}\ncard_img_0={}\ncard_img_1={}\ncard_img_2={}\ncard_img_3={}\n",
+        if monet { 1 } else { 0 },
+        card_imgs[0].replace('\n', " "),
+        card_imgs[1].replace('\n', " "),
+        card_imgs[2].replace('\n', " "),
+        card_imgs[3].replace('\n', " "),
+    );
     std::fs::write(p, body).ok();
 }
 
@@ -1504,6 +1853,13 @@ fn run_one_auto(
     // 以前这里一路用 `?`，只要 stems 目录建不出来（磁盘满、权限、路径被占），
     // 整首就会被记成「跳过」，用户以为白跑了，实际上 5.1 文件好好躺在那儿。
     if keep {
+        // 用输出名的 stem（已同名消歧：song_5.1 / song (2)_5.1）做前缀，
+        // 批量里两首同名的歌不会再互相覆盖 stems。
+        let out_tag = out_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| track.to_string());
         let write_stems = || -> Result<(), String> {
             std::fs::create_dir_all(&tmp)
                 .map_err(|e| format!("建 stems 目录 {} 失败：{e}", tmp.display()))?;
@@ -1513,7 +1869,7 @@ fn run_one_auto(
                 ("bass", &stems.bass),
                 ("other", &stems.other),
             ] {
-                let p = tmp.join(format!("{track}_{n}.wav"));
+                let p = tmp.join(format!("{out_tag}_{n}.wav"));
                 upmix_core::fileio::write_any(&p, b, None)
                     .map_err(|e| format!("写 stems {} 失败：{e}", p.display()))?;
             }
@@ -1521,7 +1877,8 @@ fn run_one_auto(
         };
         if let Err(e) = write_stems() {
             // 让人知道，但主产物算成功。
-            let _ = tx.send(Msg::Stage(format!("stems 没写成（{e}），5.1 输出不受影响")));
+            // 让人知道，但主产物算成功。用 Warn（不会被 Done 的“完成”文案覆盖）。
+            let _ = tx.send(Msg::Warn(format!("stems 没写成（{e}），5.1 输出不受影响")));
             eprintln!("stems 没写成：{e}（5.1 输出不受影响）");
         }
     }

@@ -28,11 +28,16 @@ pub fn run_desktop(initial: Option<std::path::PathBuf>) -> eframe::Result<()> {
                 }
             }
             // UPMIX_WALLPAPER=/path/to/image 可在启动时直接带壁纸。
-            if let Ok(p) = std::env::var("UPMIX_WALLPAPER") {
-                if !p.trim().is_empty() {
-                    app.set_wallpaper(&cc.egui_ctx, std::path::Path::new(p.trim()));
+            // 用 var_os 保留非 UTF-8 路径；不 trim（首尾空格可能是合法文件名）。
+            if let Some(p) = std::env::var_os("UPMIX_WALLPAPER") {
+                let p = std::path::PathBuf::from(p);
+                if !p.as_os_str().is_empty() {
+                    app.set_wallpaper(&cc.egui_ctx, &p);
                 }
             }
+            // env 只影响本次运行：把结果记为「已保存」，避免 ui() 的自动保存
+            // 把 UPMIX_THEME / UPMIX_WALLPAPER 造成的改动写进 config.txt。
+            app.pin_current_as_saved();
             Ok(Box::new(app))
         }),
     )

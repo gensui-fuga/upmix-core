@@ -33,12 +33,16 @@ pub struct Theme {
     pub accent: Color32,
     pub ok: Color32,
     pub danger: Color32,
+    /// 液态玻璃档位（0 无 / 1 标准 / 2 极致）。由 App 每帧从设置写入，
+    /// 主题预置里恒为 0；>0 时 Flat 主题也会按玻璃处理（半透明卡片、
+    /// 高光边、大圆角）。
+    pub glass: u8,
 }
 
 impl Theme {
     /// 是否有“材质”层（非平面）——决定阴影、圆角、控件填充。
     pub fn layered(&self) -> bool {
-        self.style != Style::Flat
+        self.style != Style::Flat || self.glass > 0
     }
 }
 
@@ -48,16 +52,19 @@ pub fn washi() -> Theme {
         name: "和纸",
         dark: false,
         style: Style::Flat,
-        paper: Color32::from_rgb(0xF8, 0xF4, 0xED),
-        paper2: Color32::from_rgb(0xF3, 0xEC, 0xE0),
-        card: Color32::from_rgb(0xFC, 0xFA, 0xF5),
-        stroke: Color32::from_rgba_premultiplied(0x22, 0x1B, 0x19, 0x2E),
-        ink: Color32::from_rgb(0x3B, 0x3D, 0x3F),
-        ink2: Color32::from_rgb(0x6B, 0x6F, 0x73),
-        ink3: Color32::from_rgb(0x8E, 0x91, 0x96),
-        accent: Color32::from_rgb(0x53, 0x7D, 0x96),
-        ok: Color32::from_rgb(0x7B, 0xAE, 0x7F),
-        danger: Color32::from_rgb(0x8B, 0x3A, 0x3A),
+        // 暖纸 + 墨 + 朱红（和纸上的印章色；全屏唯一高饱和色）。
+        // 全部文字/语义色对卡片白 ≥ 4.5:1（ink 14.2:1、ink2 7.2、ink3 4.6、accent 5.1、ok 5.2、danger 6.3）。
+        paper: Color32::from_rgb(0xF6, 0xF1, 0xE8),
+        paper2: Color32::from_rgb(0xEF, 0xE7, 0xDA),
+        card: Color32::from_rgb(0xFC, 0xFA, 0xF6),
+        stroke: Color32::from_rgba_unmultiplied(0x2B, 0x25, 0x20, 0x24),
+        ink: Color32::from_rgb(0x2A, 0x25, 0x20),
+        ink2: Color32::from_rgb(0x5B, 0x52, 0x47),
+        ink3: Color32::from_rgb(0x7A, 0x6F, 0x62),
+        accent: Color32::from_rgb(0xB0, 0x4A, 0x35),
+        ok: Color32::from_rgb(0x3F, 0x73, 0x50),
+        danger: Color32::from_rgb(0xA2, 0x36, 0x2D),
+        glass: 0,
     }
 }
 
@@ -67,16 +74,19 @@ pub fn plain() -> Theme {
         name: "素白",
         dark: false,
         style: Style::Flat,
-        paper: Color32::from_rgb(0xF4, 0xF5, 0xF7),
-        paper2: Color32::from_rgb(0xEC, 0xEE, 0xF1),
+        // Google 风（Lawnchair / Material 3 的蓝白灰：seed #0B57D0）。
+        // 基准白卡、浅灰底、灰阶文字；语义色对白 ≥ 4.5:1（accent 6.4、ok 6.0、danger 6.5）。
+        paper: Color32::from_rgb(0xF7, 0xF8, 0xFA),
+        paper2: Color32::from_rgb(0xEE, 0xF0, 0xF3),
         card: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-        stroke: Color32::from_rgba_premultiplied(0x20, 0x24, 0x2A, 0x24),
-        ink: Color32::from_rgb(0x2C, 0x2F, 0x33),
-        ink2: Color32::from_rgb(0x62, 0x68, 0x70),
-        ink3: Color32::from_rgb(0x90, 0x96, 0x9E),
-        accent: Color32::from_rgb(0x4A, 0x6F, 0x8A),
-        ok: Color32::from_rgb(0x5F, 0x9E, 0x6B),
-        danger: Color32::from_rgb(0x9E, 0x4A, 0x4A),
+        stroke: Color32::from_rgba_unmultiplied(0x20, 0x24, 0x2A, 0x1C),
+        ink: Color32::from_rgb(0x1C, 0x1E, 0x21),
+        ink2: Color32::from_rgb(0x55, 0x5B, 0x63),
+        ink3: Color32::from_rgb(0x67, 0x70, 0x7A),
+        accent: Color32::from_rgb(0x0B, 0x57, 0xD0),
+        ok: Color32::from_rgb(0x13, 0x73, 0x33),
+        danger: Color32::from_rgb(0xB3, 0x26, 0x1E),
+        glass: 0,
     }
 }
 
@@ -86,16 +96,19 @@ pub fn ink_night() -> Theme {
         name: "墨夜",
         dark: true,
         style: Style::Flat,
-        paper: Color32::from_rgb(0x1B, 0x1D, 0x22),
-        paper2: Color32::from_rgb(0x14, 0x16, 0x1A),
-        card: Color32::from_rgb(0x24, 0x27, 0x2E),
-        stroke: Color32::from_rgba_premultiplied(0xC8, 0xD0, 0xDA, 0x22),
-        ink: Color32::from_rgb(0xE6, 0xE8, 0xEC),
-        ink2: Color32::from_rgb(0xA8, 0xAE, 0xB8),
-        ink3: Color32::from_rgb(0x7A, 0x81, 0x8C),
-        accent: Color32::from_rgb(0x7E, 0xA8, 0xC4),
+        // 深色 Google/Dark M3 风：深灰非纯黑，暗色下用更亮表面表达层级，
+        // 语义色提亮降饱和（对卡片 #1E222A：accent 7.1、ok 7.6、danger 6.2）。
+        paper: Color32::from_rgb(0x12, 0x14, 0x18),
+        paper2: Color32::from_rgb(0x0D, 0x0F, 0x12),
+        card: Color32::from_rgb(0x1E, 0x22, 0x2A),
+        stroke: Color32::from_rgba_unmultiplied(0xC8, 0xD6, 0xE6, 0x1F),
+        ink: Color32::from_rgb(0xEA, 0xED, 0xF2),
+        ink2: Color32::from_rgb(0xAE, 0xB6, 0xC2),
+        ink3: Color32::from_rgb(0x8D, 0x97, 0xA7),
+        accent: Color32::from_rgb(0x86, 0xB2, 0xD4),
         ok: Color32::from_rgb(0x8B, 0xC0, 0x94),
-        danger: Color32::from_rgb(0xC8, 0x6B, 0x6B),
+        danger: Color32::from_rgb(0xE0, 0x8A, 0x8A),
+        glass: 0,
     }
 }
 
@@ -115,12 +128,13 @@ pub fn millennium() -> Theme {
         paper2: Color32::from_rgb(0xF0, 0xF1, 0xF4),
         card: Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 205),
         stroke: Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 242),
-        ink: Color32::from_rgb(0x1F, 0x21, 0x28),
-        ink2: Color32::from_rgb(0x4A, 0x4D, 0x57),
-        ink3: Color32::from_rgb(0x68, 0x6C, 0x78),
-        accent: Color32::from_rgb(0x0F, 0x6E, 0x96),
-        ok: Color32::from_rgb(0x2A, 0x7A, 0x4C),
-        danger: Color32::from_rgb(0xA8, 0x1E, 0x12),
+        ink: Color32::from_rgb(0x17, 0x1A, 0x20),
+        ink2: Color32::from_rgb(0x43, 0x49, 0x54),
+        ink3: Color32::from_rgb(0x5F, 0x65, 0x72),
+        accent: Color32::from_rgb(0x0C, 0x65, 0x85),
+        ok: Color32::from_rgb(0x24, 0x6B, 0x44),
+        danger: Color32::from_rgb(0xA0, 0x20, 0x18),
+        glass: 0,
     }
 }
 
@@ -148,10 +162,11 @@ pub fn neon() -> Theme {
         stroke: Color32::from_rgba_unmultiplied(0x3D, 0xE1, 0xFF, 96),
         ink: Color32::from_rgb(0xED, 0xEF, 0xF5),
         ink2: Color32::from_rgb(0xB7, 0xBE, 0xCC),
-        ink3: Color32::from_rgb(0x8E, 0x96, 0xA6),
-        accent: Color32::from_rgb(0xFF, 0x3D, 0x9E),
+        ink3: Color32::from_rgb(0x93, 0x9C, 0xAC),
+        accent: Color32::from_rgb(0xFF, 0x4D, 0xA6),
         ok: Color32::from_rgb(0x4A, 0xDE, 0x9B),
-        danger: Color32::from_rgb(0xFF, 0x5C, 0x6E),
+        danger: Color32::from_rgb(0xFF, 0x6B, 0x7A),
+        glass: 0,
     }
 }
 
@@ -174,10 +189,11 @@ pub fn dreamcore() -> Theme {
         stroke: Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 220),
         ink: Color32::from_rgb(0x3B, 0x32, 0x50),
         ink2: Color32::from_rgb(0x5A, 0x52, 0x70),
-        ink3: Color32::from_rgb(0x72, 0x6A, 0x88),
-        accent: Color32::from_rgb(0x73, 0x46, 0xB8),
-        ok: Color32::from_rgb(0x2C, 0x78, 0x60),
+        ink3: Color32::from_rgb(0x6E, 0x66, 0x84),
+        accent: Color32::from_rgb(0x6A, 0x3C, 0xB0),
+        ok: Color32::from_rgb(0x28, 0x6F, 0x58),
         danger: Color32::from_rgb(0x9E, 0x2F, 0x4C),
+        glass: 0,
     }
 }
 
@@ -288,6 +304,9 @@ pub struct Card {
     corner: f32,
     accent: Color32,
     dark: bool,
+    glass: u8,
+    /// 卡片自定义背景图（可选）。
+    bg: Option<egui::TextureHandle>,
 }
 
 impl Card {
@@ -296,11 +315,30 @@ impl Card {
         ui: &mut egui::Ui,
         add: impl FnOnce(&mut egui::Ui) -> R,
     ) -> egui::InnerResponse<R> {
+        if let Some(bg) = self.bg.clone() {
+            return self.show_with_bg(ui, &bg, add);
+        }
         let resp = self.frame.show(ui, add);
         let rect = resp.response.rect;
         let p = ui.painter();
         match self.style {
-            Style::Flat => {}
+            Style::Flat => {
+                // 液态玻璃（液态/极致档）：Flat 主题在 glass>=2 时也按玻璃画。
+                // 毛玻璃（glass==1）只有半透明+背景模糊感，不加高光——这是和
+                // 液态玻璃的区别。高光复用千禧/梦核同一套 helper。
+                if self.glass >= 2 {
+                    top_sheen(p, rect, self.corner);
+                    edge_highlight(p, rect, self.corner, 190, 74);
+                    if self.glass >= 3 {
+                        glow(
+                            &p.with_clip_rect(rect),
+                            egui::pos2(rect.center().x, rect.top() + 6.0),
+                            rect.width() * 0.55,
+                            Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 40),
+                        );
+                    }
+                }
+            }
             Style::Metal => {
                 // 千禧：白玻璃卡片 + 铬扫光 + 亮银镜面边（金属要亮）。
                 metal_sheen(p, rect);
@@ -317,15 +355,69 @@ impl Card {
         }
         resp
     }
+
+    /// 卡片有自定义背景图：图片在最底层，上面盖一层跟随主题的玻璃蒙层，
+    /// 再上面才是卡片内容。用 `Frame::begin` 拿到底下的绘制位（ShapeIdx 占位），
+    /// 这样不依赖帧顺序、也不改 egui 的 Frame 内部。
+    fn show_with_bg<R>(
+        self,
+        ui: &mut egui::Ui,
+        bg: &egui::TextureHandle,
+        add: impl FnOnce(&mut egui::Ui) -> R,
+    ) -> egui::InnerResponse<R> {
+        let fill = self.frame.fill;
+        let stroke = self.frame.stroke;
+        let frame = self.frame.fill(Color32::TRANSPARENT).stroke(Stroke::NONE);
+        let mut prepared = frame.begin(ui);
+        let painter = prepared.content_ui.painter().clone();
+        // 占位（稍后填真实形状）：图片 → 玻璃蒙层 → 描边，全在内容之下。
+        let img_idx = painter.add(egui::Shape::Noop);
+        let veil_idx = painter.add(egui::Shape::Noop);
+        let edge_idx = painter.add(egui::Shape::Noop);
+        let ret = add(&mut prepared.content_ui);
+        let card_rect = prepared.frame.widget_rect(prepared.content_ui.min_rect());
+        let corner = egui::CornerRadius::same(self.corner as u8);
+        let mut mesh = egui::Mesh::with_texture(bg.id());
+        mesh.add_rect_with_uv(
+            card_rect,
+            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+            Color32::WHITE,
+        );
+        painter.set(img_idx, egui::Shape::mesh(mesh));
+        // 蒙层颜色跟随卡片底色（主题/玻璃档位），但透明度压低让图片透出来；
+        // 同时保证下限，文字始终可读。
+        let va = ((fill.a() as f32) * 0.86).clamp(176.0, 232.0) as u8;
+        let veil = Color32::from_rgba_unmultiplied(fill.r(), fill.g(), fill.b(), va);
+        painter.set(veil_idx, egui::Shape::rect_filled(card_rect, corner, veil));
+        painter.set(
+            edge_idx,
+            egui::Shape::rect_stroke(card_rect.shrink(0.5), corner, stroke, egui::StrokeKind::Inside),
+        );
+        // 阴影由 frame 自己画（填充透明，只有阴影），在图片之下。
+        prepared.paint(ui);
+        let resp = prepared.allocate_space(ui);
+        if self.glass >= 2 {
+            top_sheen(ui.painter(), card_rect, self.corner);
+            edge_highlight(ui.painter(), card_rect, self.corner, 190, 74);
+        }
+        egui::InnerResponse::new(ret, resp)
+    }
 }
 
 pub fn card(t: &Theme) -> Card {
+    card_img(t, None)
+}
+
+/// 带自定义背景图的卡片（图由 `load_card_image` 预先切好圆角）。
+pub fn card_img(t: &Theme, bg: Option<egui::TextureHandle>) -> Card {
     Card {
         frame: card_frame(t),
         style: t.style,
         corner: if t.layered() { 24.0 } else { 16.0 },
         accent: t.accent,
         dark: t.dark,
+        glass: t.glass,
+        bg,
     }
 }
 
@@ -653,9 +745,61 @@ fn edge_highlight(painter: &egui::Painter, rect: egui::Rect, corner: f32, bright
     lower.rect_stroke(r, cr, egui::Stroke::new(1.5, soft), egui::StrokeKind::Inside);
 }
 
-/// 读取一张图片，缩小 + 高斯模糊后传为纹理。模糊是关键：失焦的壁纸才像 iOS。
-pub fn load_wallpaper(ctx: &egui::Context, path: &std::path::Path) -> Result<egui::TextureHandle, String> {
+/// 加载卡片自定义背景图：cover 裁成 440×320，并把四角按圆角半径 34 切成透明
+/// （egui 没有圆角裁剪路径，所以把 alpha 蒙版预先烘进纹理）。返回纹理和种子色
+/// （种子色同样喂给莫奈取色）。
+pub fn load_card_image(
+    ctx: &egui::Context,
+    path: &std::path::Path,
+) -> Result<(egui::TextureHandle, Color32), String> {
     let img = image::open(path).map_err(|e| format!("打不开图片：{e}"))?;
+    let seed = image_seed_color(&img);
+    let (w, h) = (440u32, 320u32);
+    let img = img.resize_to_fill(w, h, image::imageops::FilterType::Triangle);
+    let mut rgba = img.to_rgba8();
+    let r = 34i64;
+    let (wi, hi) = (w as i64, h as i64);
+    for y in 0..hi {
+        for x in 0..wi {
+            let dx = if x < r {
+                r - x
+            } else if x >= wi - r {
+                x - (wi - r - 1)
+            } else {
+                0
+            };
+            let dy = if y < r {
+                r - y
+            } else if y >= hi - r {
+                y - (hi - r - 1)
+            } else {
+                0
+            };
+            if dx > 0 && dy > 0 && dx * dx + dy * dy > r * r {
+                rgba.put_pixel(x as u32, y as u32, image::Rgba([0, 0, 0, 0]));
+            }
+        }
+    }
+    let ci = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], rgba.as_raw());
+    Ok((
+        ctx.load_texture(
+            format!("upmix_card_img_{}", path.display()),
+            ci,
+            egui::TextureOptions::LINEAR,
+        ),
+        seed,
+    ))
+}
+
+/// 读取一张图片，缩小 + 高斯模糊后传为纹理。模糊是关键：失焦的壁纸才像 iOS。
+///
+/// 同时返回从壁纸里取出的「莫奈（Monet）种子色」，供 App 派生出强调色。
+pub fn load_wallpaper(
+    ctx: &egui::Context,
+    path: &std::path::Path,
+) -> Result<(egui::TextureHandle, Color32), String> {
+    let img = image::open(path).map_err(|e| format!("打不开图片：{e}"))?;
+    let seed = image_seed_color(&img);
     // 先缩到长边 640，再高斯模糊；egui 线性放大后就是柔和的磨砂背景。
     let long = img.width().max(img.height());
     let img = if long > 640 {
@@ -668,11 +812,158 @@ pub fn load_wallpaper(ctx: &egui::Context, path: &std::path::Path) -> Result<egu
     let (w, h) = rgba.dimensions();
     let color_image =
         egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], rgba.as_raw());
-    Ok(ctx.load_texture(
+    let tex = ctx.load_texture(
         "upmix_wallpaper",
         color_image,
         egui::TextureOptions::LINEAR,
-    ))
+    );
+    Ok((tex, seed))
+}
+
+// ---- 莫奈取色（Material You / Monet）----
+//
+// Android 12 起 Material You 的「Monet」从壁纸选一个种子色，再生成整套
+// 配色。这里取其中影响最大的部分：从壁纸挑出最突出的一个色相，压成
+// 可读的强调色。纯 egui、无新依赖。
+
+/// 从图片里挑种子色：按饱和度²×明度加权，取 12 个色相桶里权重最大的一桶的
+/// 加权平均色；整张图接近黑白时退回全图平均色。
+pub fn image_seed_color(img: &image::DynamicImage) -> Color32 {
+    let small = img.resize(32, 32, image::imageops::FilterType::Triangle).to_rgb8();
+    let mut bins = [0f64; 12];
+    let mut sums = [[0f64; 3]; 12];
+    let mut avg = [0f64; 3];
+    for p in small.pixels() {
+        let (r, g, b) = (p[0] as f64 / 255.0, p[1] as f64 / 255.0, p[2] as f64 / 255.0);
+        avg[0] += r;
+        avg[1] += g;
+        avg[2] += b;
+        let (h, s, l) = rgb_to_hsl(r, g, b);
+        let w = s * s * (0.15 + 0.85 * l);
+        let bi = ((h * 12.0).floor() as usize).min(11);
+        bins[bi] += w;
+        sums[bi][0] += r * w;
+        sums[bi][1] += g * w;
+        sums[bi][2] += b * w;
+    }
+    let n = small.pixels().len().max(1) as f64;
+    let mut best = 0usize;
+    for i in 1..12 {
+        if bins[i] > bins[best] {
+            best = i;
+        }
+    }
+    if bins[best] < 0.02 {
+        return Color32::from_rgb(
+            (avg[0] / n * 255.0).round().clamp(0.0, 255.0) as u8,
+            (avg[1] / n * 255.0).round().clamp(0.0, 255.0) as u8,
+            (avg[2] / n * 255.0).round().clamp(0.0, 255.0) as u8,
+        );
+    }
+    let w = bins[best];
+    Color32::from_rgb(
+        (sums[best][0] / w * 255.0).round().clamp(0.0, 255.0) as u8,
+        (sums[best][1] / w * 255.0).round().clamp(0.0, 255.0) as u8,
+        (sums[best][2] / w * 255.0).round().clamp(0.0, 255.0) as u8,
+    )
+}
+
+/// 把种子色变成可读的强调色：保留色相、略降饱和，并调整明度直到对
+/// 卡片底（亮色主题白卡 / 暗色主题深卡）的对比度 ≥ 4.6:1。
+pub fn monet_accent(seed: Color32, dark: bool) -> Color32 {
+    let (h, s, _) = rgb_to_hsl(
+        seed.r() as f64 / 255.0,
+        seed.g() as f64 / 255.0,
+        seed.b() as f64 / 255.0,
+    );
+    let s = (s * 0.85).clamp(0.28, 0.72);
+    let bg = if dark { [0x1E, 0x22, 0x2A] } else { [0xFF, 0xFF, 0xFF] };
+    let mut l = if dark { 0.62 } else { 0.40 };
+    let mut out = {
+        let c = hsl_to_rgb(h, s, l);
+        Color32::from_rgb(
+            (c[0] * 255.0).round().clamp(0.0, 255.0) as u8,
+            (c[1] * 255.0).round().clamp(0.0, 255.0) as u8,
+            (c[2] * 255.0).round().clamp(0.0, 255.0) as u8,
+        )
+    };
+    for _ in 0..24 {
+        if contrast_ratio(out, bg) >= 4.6 {
+            break;
+        }
+        l = if dark { (l + 0.02).min(0.95) } else { (l - 0.02).max(0.10) };
+        let c = hsl_to_rgb(h, s, l);
+        out = Color32::from_rgb(
+            (c[0] * 255.0).round().clamp(0.0, 255.0) as u8,
+            (c[1] * 255.0).round().clamp(0.0, 255.0) as u8,
+            (c[2] * 255.0).round().clamp(0.0, 255.0) as u8,
+        );
+    }
+    out
+}
+
+fn rgb_to_hsl(r: f64, g: f64, b: f64) -> (f64, f64, f64) {
+    let mx = r.max(g).max(b);
+    let mn = r.min(g).min(b);
+    let l = (mx + mn) / 2.0;
+    if (mx - mn).abs() < 1e-9 {
+        return (0.0, 0.0, l);
+    }
+    let d = mx - mn;
+    let s = if l > 0.5 { d / (2.0 - mx - mn) } else { d / (mx + mn) };
+    let h = if mx == r {
+        ((g - b) / d + if g < b { 6.0 } else { 0.0 }) / 6.0
+    } else if mx == g {
+        ((b - r) / d + 2.0) / 6.0
+    } else {
+        ((r - g) / d + 4.0) / 6.0
+    };
+    (h, s, l)
+}
+
+fn hsl_to_rgb(h: f64, s: f64, l: f64) -> [f64; 3] {
+    if s <= 0.0 {
+        return [l, l, l];
+    }
+    let q = if l < 0.5 {
+        l * (1.0 + s)
+    } else {
+        l + s - l * s
+    };
+    let p = 2.0 * l - q;
+    let f = |t: f64| -> f64 {
+        let t = t.rem_euclid(1.0);
+        if t < 1.0 / 6.0 {
+            p + (q - p) * 6.0 * t
+        } else if t < 0.5 {
+            q
+        } else if t < 2.0 / 3.0 {
+            p + (q - p) * (2.0 / 3.0 - t) * 6.0
+        } else {
+            p
+        }
+    };
+    [f(h + 1.0 / 3.0), f(h), f(h - 1.0 / 3.0)]
+}
+
+fn rel_lum(c: Color32) -> f64 {
+    let f = |v: u8| {
+        let x = v as f64 / 255.0;
+        if x <= 0.04045 {
+            x / 12.92
+        } else {
+            ((x + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * f(c.r()) + 0.7152 * f(c.g()) + 0.0722 * f(c.b())
+}
+
+fn contrast_ratio(a: Color32, bg: [u8; 3]) -> f64 {
+    let b = Color32::from_rgb(bg[0], bg[1], bg[2]);
+    let (la, lb) = (rel_lum(a), rel_lum(b));
+    let hi = la.max(lb);
+    let lo = la.min(lb);
+    (hi + 0.05) / (lo + 0.05)
 }
 
 fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
