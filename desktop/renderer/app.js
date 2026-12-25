@@ -575,6 +575,7 @@ function collectOptions() {
     fast: { ...state.fast },
     auto: { ...state.auto },
     quiet: false,
+    progress: true,
   };
 }
 
@@ -652,7 +653,22 @@ function bindRunEvents() {
       setStatus('运行中…', 'run');
     } else if (ev.type === 'line') {
       const t = String(ev.text || '').trim();
-      if (t) setStatus(t.length > 120 ? t.slice(0, 120) + '…' : t, 'run');
+      if (t.startsWith('@@upmix ')) {
+        // 结构化进度：{"stage":"重混中","progress":0.42}
+        try {
+          const p = JSON.parse(t.slice(8));
+          const prog = $('#progress');
+          if (typeof p.progress === 'number') {
+            prog.classList.remove('indeterminate');
+            $('#progress-fill').style.width = Math.round(Math.max(0, Math.min(1, p.progress)) * 100) + '%';
+          } else {
+            prog.classList.add('indeterminate');
+          }
+          if (p.stage) setStatus(String(p.stage), 'run');
+        } catch (e) { /* malformed line: ignore */ }
+      } else if (t) {
+        setStatus(t.length > 120 ? t.slice(0, 120) + '…' : t, 'run');
+      }
     } else if (ev.type === 'done') {
       state.running = false;
       const prog = $('#progress');

@@ -86,6 +86,30 @@ pub struct Cli {
     #[arg(long)]
     pub no_decorrelate: bool,
 
+    // ---- auto-mode routing ----
+    /// auto 模式：人声居中量（0 = 不推中置；默认 1.0）。
+    #[arg(long, default_value_t = 1.0)]
+    pub vocal_center: f64,
+    /// auto 模式：人声宽度（默认 0.30）。
+    #[arg(long, default_value_t = 0.30)]
+    pub vocal_width: f64,
+    /// auto 模式：鼓组居中量（默认 0.15）。
+    #[arg(long, default_value_t = 0.15)]
+    pub drum_center: f64,
+    /// auto 模式：other 轨环绕量（默认 0.60）。
+    #[arg(long, default_value_t = 0.60)]
+    pub other_surround: f64,
+    /// auto 模式：LFE 增益 dB（默认 -3）。
+    #[arg(long, default_value_t = -3.0)]
+    pub auto_lfe_gain_db: f64,
+    /// auto 模式：LFE 分频 Hz（默认 150）。
+    #[arg(long, default_value_t = 150.0)]
+    pub auto_lfe_hz: f64,
+
+    /// 给 GUI 用的结构化进度：stderr 每行 `@@upmix {"stage":"…","progress":0.42}`。
+    #[arg(long)]
+    pub progress: bool,
+
     /// Keep intermediate separated stems (auto mode).
     #[arg(long)]
     pub keep_stems: bool,
@@ -291,6 +315,51 @@ fn run_batch(cli: &Cli, normalize: NormalizeMode, dir: &Path, t0: Instant) -> Re
     Ok(())
 }
 
+/// JSON 字符串转义（进度协议用；只处理必要的几类字符）。
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// `--progress`：给 GUI 的结构化进度行。批处理时只发阶段文字（不冒充总进度）。
+fn emit_progress(cli: &Cli, stage: &str, progress: Option<f64>) {
+    if !cli.progress {
+        return;
+    }
+    let p = if cli.batch.is_some() { None } else { progress };
+    match p {
+        Some(p) => eprintln!(
+            "@@upmix {{\"stage\":\"{}\",\"progress\":{:.4}}}",
+            json_escape(stage),
+            p.clamp(0.0, 1.0)
+        ),
+        None => eprintln!("@@upmix {{\"stage\":\"{}\"}}", json_escape(stage)),
+    }
+}
+
+fn probe_bits(path: &Path) -> Option<u32> {
+    match ext_of(path).as_str() {
+        "wav" | "wave" => hound::WavReader::open(path)
+            .ok()
+            .map(|r| r.spec().bits_per_sample as u32),
+        "flac" => claxon::FlacReader::open(path)
+            .ok()
+            .map(|r| r.streaminfo().bits_per_sample),
+        _ => None,
+    }
+}
+
 fn process_one(
     cli: &Cli,
     normalize: NormalizeMode,
@@ -340,8 +409,20 @@ fn run_fast(
             buf.num_channels()
         );
     }
-    let output = Upmixer::new(cfg).process(&buf)?;
+    emit_progress(cli, "重混中", Some(0.05));
+    let mut last_frac = 0.0f64;
+    let output = Upmixer::new(cfg).process_with_progress(&buf, |done, total| {
+        if total > 0 {
+            let frac = done as f64 / total as f64;
+            if frac - last_frac >= 0.02 || frac >= 1.0 - 1e-9 {
+                last_frac = frac;
+                emit_progress(cli, "重混中", Some(0.05 + frac * 0.85));
+            }
+        }
+    })?;
+    emit_progress(cli, "写入输出", Some(0.92));
     write_any(out_path, &output, Some(input))?;
+    emit_progress(cli, "完成", Some(1.0));
     if verbose || !cli.quiet {
         report(out_path, &output, t0);
     }
@@ -355,6 +436,17 @@ fn run_auto(cli: &Cli, input: &Path, out_path: &Path, verbose: bool, t0: Instant
         std::env::temp_dir().join(format!("upmix-stems-{}", std::process::id()))
     });
     std::fs::create_dir_all(&tmp).ok();
+    emit_progress(cli, "读取音频", Some(0.02));
+
+    // 源采样率：wav/flac 读头（便宜）；其它格式只有内置分支顺手拿得到。
+    let mut src_sr_hint = probe_sample_rate(input).filter(|&r| r > 0);
+    if src_sr_hint.is_none() && cli.external_demucs {
+        src_sr_hint = crate::fileio::read_any(input)
+            .ok()
+            .map(|b| b.sample_rate)
+            .filter(|&r| r > 0);
+    }
+    let src_bits_hint = probe_bits(input).unwrap_or(24);
 
     // 默认走内置引擎（纯 Rust + ONNX Runtime），不依赖 Python / pip。
     // 想用外挂的 demucs 就加 --external-demucs。
@@ -372,18 +464,28 @@ fn run_auto(cli: &Cli, input: &Path, out_path: &Path, verbose: bool, t0: Instant
         }
         None
     };
+    emit_progress(cli, "分离中", Some(0.10));
 
     let (vocals, drums, bass, other) = match wanted {
-        Some(dir) => (
-            wav::read(&dir.join("vocals.wav"))?,
-            wav::read(&dir.join("drums.wav"))?,
-            wav::read(&dir.join("bass.wav"))?,
-            wav::read(&dir.join("other.wav"))?,
-        ),
+        Some(dir) => {
+            // demucs 默认把 stem 存成 16-bit；按源位深标记回去，
+            // 免得 24/32-bit 源被静默降位深。
+            let tag = |mut b: AudioBuffer| {
+                b.bits_per_sample = src_bits_hint;
+                b
+            };
+            (
+                tag(wav::read(&dir.join("vocals.wav"))?),
+                tag(wav::read(&dir.join("drums.wav"))?),
+                tag(wav::read(&dir.join("bass.wav"))?),
+                tag(wav::read(&dir.join("other.wav"))?),
+            )
+        }
         None => {
             // 内置离线引擎：读进来、非 44.1k 就先重采样，直接跑模型（不联网、不经文件）。
             let src = crate::fileio::read_any(input)?;
             let src_bits = src.bits_per_sample;
+            src_sr_hint = Some(src.sample_rate);
             let feed = if src.sample_rate == 44100 {
                 src
             } else {
@@ -399,6 +501,20 @@ fn run_auto(cli: &Cli, input: &Path, out_path: &Path, verbose: bool, t0: Instant
                 bail!("input must be stereo for auto mode");
             }
             let s = crate::builtin_sep::separate(&feed)?;
+            if cli.keep_stems {
+                // 以前内置分支不写盘，却还会打印 “stems kept in …”。现在真的写出来。
+                for (name, b) in [
+                    ("vocals", &s.vocals),
+                    ("drums", &s.drums),
+                    ("bass", &s.bass),
+                    ("other", &s.other),
+                ] {
+                    let p = tmp.join(format!("{name}.wav"));
+                    write_any(&p, b, None)
+                        .with_context(|| format!("写 stems {} 失败", p.display()))?;
+                }
+            }
+            emit_progress(cli, "路由 5.1", Some(0.72));
             // 模型内部固定 44.1k/32bit。把“位深”标回源值，采样率后面再重采样回源；
             // 否则 24bit/192k 的原文件会被降成 32bit/44.1k。
             let tag = |mut b: AudioBuffer| {
@@ -410,7 +526,7 @@ fn run_auto(cli: &Cli, input: &Path, out_path: &Path, verbose: bool, t0: Instant
     };
     let stem_sr = vocals.sample_rate;
     let bits = vocals.bits_per_sample;
-    let src_sr = probe_sample_rate(input).unwrap_or(stem_sr);
+    let src_sr = src_sr_hint.filter(|&r| r > 0).unwrap_or(stem_sr);
 
     let stems = crate::auto::Stems {
         sample_rate: stem_sr,
@@ -420,7 +536,26 @@ fn run_auto(cli: &Cli, input: &Path, out_path: &Path, verbose: bool, t0: Instant
         bass,
         other,
     };
-    let mut mixed = crate::auto::route(&stems, &crate::auto::StemRouting::default())?;
+    let routing = crate::auto::StemRouting {
+        vocal_center: cli.vocal_center,
+        vocal_width: cli.vocal_width,
+        drum_center: cli.drum_center,
+        other_surround: cli.other_surround,
+        lfe_gain_db: cli.auto_lfe_gain_db,
+        lfe_hz: cli.auto_lfe_hz,
+        ..Default::default()
+    };
+    if !(routing.lfe_hz.is_finite() && routing.lfe_hz > 0.0 && routing.lfe_hz < stem_sr as f64 * 0.45)
+        || !routing.lfe_gain_db.is_finite()
+    {
+        bail!(
+            "auto 模式参数不合法：lfe_hz 需在 (0, {:.0}) Hz 内（当前 {}），lfe_gain_db 需为有限数（当前 {}）",
+            stem_sr as f64 * 0.45,
+            routing.lfe_hz,
+            routing.lfe_gain_db
+        );
+    }
+    let mut mixed = crate::auto::route(&stems, &routing)?;
 
     if src_sr != stem_sr {
         if !cli.quiet {
@@ -433,7 +568,9 @@ fn run_auto(cli: &Cli, input: &Path, out_path: &Path, verbose: bool, t0: Instant
     if peak > 1.0 {
         mixed.apply_gain(1.0 / peak);
     }
+    emit_progress(cli, "写入输出", Some(0.9));
     write_any(out_path, &mixed, Some(input))?;
+    emit_progress(cli, "完成", Some(1.0));
 
     if cli.stem_cache.is_none() && !cli.keep_stems {
         let _ = std::fs::remove_dir_all(&tmp);
@@ -449,33 +586,42 @@ fn run_auto(cli: &Cli, input: &Path, out_path: &Path, verbose: bool, t0: Instant
     Ok(())
 }
 
-fn find_stems_dir(root: &Path, input: &Path) -> Result<PathBuf> {
+fn find_stems_dir(root: &Path, input: &Path, model: &str) -> Result<PathBuf> {
     let track = input
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("track");
-    fn walk(dir: &Path, track: &str) -> Option<PathBuf> {
+    fn walk(dir: &Path, track: &str, model: &str) -> Option<PathBuf> {
         for e in std::fs::read_dir(dir).ok()?.flatten() {
             let p = e.path();
             if p.is_dir() {
+                // 缓存键必须带上模型名（demucs 的输出是 <out>/<model>/<track>/），
+                // 且四轨都要在——半成品不算命中，换模型也不能复用旧 stems。
                 if p.file_name().and_then(|n| n.to_str()) == Some(track)
+                    && p.parent()
+                        .and_then(|q| q.file_name())
+                        .and_then(|n| n.to_str())
+                        == Some(model)
                     && p.join("vocals.wav").exists()
+                    && p.join("drums.wav").exists()
+                    && p.join("bass.wav").exists()
+                    && p.join("other.wav").exists()
                 {
                     return Some(p);
                 }
-                if let Some(f) = walk(&p, track) {
+                if let Some(f) = walk(&p, track, model) {
                     return Some(f);
                 }
             }
         }
         None
     }
-    walk(root, track).with_context(|| format!("no stems found under {}", root.display()))
+    walk(root, track, model).with_context(|| format!("no stems found under {}", root.display()))
 }
 
 /// 外挂 demucs 的分支（只有 --external-demucs 时才走）。
 fn demucs_separate_dir(cli: &Cli, input: &Path, tmp: &Path) -> Result<PathBuf> {
-    if let Some(dir) = find_stems_dir(tmp, input)
+    if let Some(dir) = find_stems_dir(tmp, input, &cli.model)
         .ok()
         .filter(|d| d.join("vocals.wav").exists())
     {
@@ -503,7 +649,7 @@ fn demucs_separate_dir(cli: &Cli, input: &Path, tmp: &Path) -> Result<PathBuf> {
     if !status.success() {
         bail!("demucs exited with {status}");
     }
-    find_stems_dir(tmp, input)
+    find_stems_dir(tmp, input, &cli.model)
 }
 
 /// 读文件的采样率，纯 Rust（FLAC 用 claxon、WAV 用 hound），不依赖 ffprobe。

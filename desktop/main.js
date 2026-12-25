@@ -12,6 +12,8 @@ const AUDIO_EXTS = new Set([
   'flac', 'wav', 'wave', 'mp3', 'm4a', 'mp4', 'aac', 'ogg', 'oga', 'opus', 'wma', 'aiff',
   'aif', 'alac', 'ape', 'wv', 'mpc', 'caf', 'mka', 'w64', 'amr', 'ac3', 'dts', 'm4b',
 ]);
+// 目录扫描时跳过视频/大容器（用户显式用「文件」选才处理）
+const SCAN_SKIP = new Set(['mp4', 'mka', 'ac3', 'dts', 'wma']);
 const IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'webp', 'bmp', 'gif', 'avif']);
 
 const APP_DIR = __dirname;
@@ -120,7 +122,9 @@ async function walkAudio(dir, depth, out) {
       if (depth > 0) await walkAudio(full, depth - 1, out);
     } else if (ent.isFile()) {
       const ext = path.extname(ent.name).slice(1).toLowerCase();
-      if (AUDIO_EXTS.has(ext)) out.push(full);
+      // 跳过自己产出的 5.1 成品（避免批量把 6 声道成品再混一遍）
+      const stem = ent.name.replace(/\.[^.]+$/, '');
+      if (AUDIO_EXTS.has(ext) && !SCAN_SKIP.has(ext) && !stem.endsWith('_5.1')) out.push(full);
     }
   }
 }
@@ -165,6 +169,14 @@ function buildArgs(opts) {
   a.push('--mode', opts.mode === 'auto' ? 'auto' : 'fast');
   if (opts.mode === 'auto') {
     if (opts.keepStems) a.push('--keep-stems');
+    if (opts.auto) {
+      a.push('--vocal-center', String(opts.auto.vocalCenter ?? 1));
+      a.push('--vocal-width', String(opts.auto.vocalWidth ?? 0.3));
+      a.push('--drum-center', String(opts.auto.drumCenter ?? 0.15));
+      a.push('--other-surround', String(opts.auto.otherSurround ?? 0.6));
+      a.push('--auto-lfe-gain-db', String(opts.auto.lfeGain ?? -3));
+      a.push('--auto-lfe-hz', String(opts.auto.lfeHz ?? 150));
+    }
   } else if (opts.fast) {
     a.push('--lfe-gain-db', String(opts.fast.lfeGain ?? -3));
     a.push('--surround-gain-db', String(opts.fast.surGain ?? -3));
@@ -173,11 +185,20 @@ function buildArgs(opts) {
     a.push('--win-size', String(opts.fast.win ?? 4096));
   }
   if (opts.format) a.push('--format', opts.format);
+  if (opts.progress) a.push('--progress');
   return a;
 }
 
 function registerIpc() {
-  ipcMain.handle('env:home', () => app.getPath('home'));
+  ipcMain.on('renderer:error', (_e, msg) => console.error('[renderer]', msg));
+  ipcMain.handle('env:home', () => {
+    const home = app.getPath('home');
+    try {
+      const music = path.join(home, 'Music');
+      if (fs.existsSync(music)) return music;
+    } catch (e) { /* ignore */ }
+    return home;
+  });
   ipcMain.handle('settings:load', () => readSettings());
   ipcMain.handle('settings:save', (_e, s) => writeSettings(s));
 

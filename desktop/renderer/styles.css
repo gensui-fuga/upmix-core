@@ -222,6 +222,8 @@ html[data-theme="neon"] {
 .brand-text { display: flex; flex-direction: column; line-height: 1.15; }
 .brand-name { font-size: 17px; font-weight: 800; letter-spacing: .01em; }
 .brand-sub { font-size: 10.5px; color: var(--ink2); letter-spacing: .06em; text-transform: uppercase; }
+.brand-mark { transition: transform .35s var(--spring-snappy), box-shadow .25s var(--ease); }
+.brand:hover .brand-mark { transform: rotate(-8deg) scale(1.07); }
 .top-actions { display: flex; align-items: center; gap: 8px; }
 .version-pill {
   font-size: 11px; font-weight: 700; color: var(--accent-soft-ink);
@@ -235,6 +237,8 @@ html[data-theme="neon"] {
 }
 .icon-btn:hover { background: rgba(var(--surface-rgb), .8); }
 .icon-btn:active { transform: scale(.94); }
+.icon-btn .ms { transition: transform .35s var(--spring-soft); }
+.icon-btn:hover .ms { transform: rotate(22deg); }
 
 /* ---------- views ---------- */
 .views { flex: 1; overflow-y: auto; overflow-x: hidden; padding: 4px 14px 128px; scroll-behavior: smooth; }
@@ -243,7 +247,7 @@ html[data-theme="neon"] {
 .views::-webkit-scrollbar-track { background: transparent; }
 .view { display: none; }
 .view.is-active { display: block; animation: view-in var(--dur-slow) var(--ease) both; }
-@keyframes view-in { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: none; } }
+@keyframes view-in { from { opacity: 0; transform: translateY(10px); filter: blur(5px); } to { opacity: 1; transform: none; filter: blur(0); } }
 .view.is-active .card {
   animation: card-in .46s var(--ease) backwards;
   animation-delay: calc(var(--i, 0) * 46ms + 30ms);
@@ -437,6 +441,9 @@ html[data-liquid="ultra"] .card.has-lens .lens-bg {
   margin-top: 10px; border-radius: 16px; overflow: hidden auto; max-height: 172px;
   background: rgba(var(--field-rgb), .5); border: 1px solid var(--outline);
 }
+.file-list::-webkit-scrollbar { width: 6px; background: transparent; }
+.file-list::-webkit-scrollbar-thumb { background: rgba(var(--ink-rgb), .18); border-radius: 3px; }
+.file-list::-webkit-scrollbar-track { background: transparent; }
 .file-row {
   display: flex; align-items: center; gap: 9px; padding: 9px 11px; cursor: pointer; font-size: 13.5px;
   border-bottom: 1px solid var(--outline); transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
@@ -516,6 +523,7 @@ html[data-liquid="ultra"] .card.has-lens .lens-bg {
   transition: all var(--dur-fast) var(--ease);
 }
 .chips button:hover { border-color: var(--outline-2); color: var(--ink); }
+.chips button:hover { transform: translateY(-1px); }
 .chips button.on { background: var(--accent-soft); color: var(--accent-soft-ink); border-color: transparent; }
 .chips button:active { transform: scale(.95); }
 
@@ -540,7 +548,14 @@ input[type="range"]:active::-webkit-slider-thumb { transform: scale(1.15); }
 
 /* ---------- progress / status ---------- */
 .progress { position: relative; height: 8px; margin: 12px 0 2px; border-radius: 999px; background: var(--track); overflow: hidden; }
-.progress-fill { height: 100%; width: 0%; border-radius: 999px; background: linear-gradient(90deg, var(--accent), color-mix(in srgb, var(--accent) 70%, white)); transition: width .18s linear; }
+.progress-fill {
+  height: 100%; width: 0%; border-radius: 999px;
+  background: linear-gradient(90deg, var(--accent) 0%, color-mix(in srgb, var(--accent) 55%, white) 50%, var(--accent) 100%);
+  background-size: 200% 100%;
+  animation: flow 2.4s linear infinite;
+  transition: width .22s var(--ease);
+}
+@keyframes flow { to { background-position: -200% 0; } }
 .progress.indeterminate .progress-fill { width: 34%; animation: indet 1.15s var(--ease) infinite; }
 @keyframes indet { 0% { transform: translateX(-110%); } 100% { transform: translateX(310%); } }
 .progress-sheen { position: absolute; inset: 0; background: linear-gradient(90deg, transparent, rgba(255, 255, 255, .45), transparent); transform: translateX(-100%); animation: sheen 2.2s linear infinite; opacity: 0; }
@@ -579,6 +594,7 @@ input[type="range"]:active::-webkit-slider-thumb { transform: scale(1.15); }
 }
 .dock-item .ms { font-size: 19px; }
 .dock-item:active { transform: scale(.96); }
+.dock-item:not(.is-active):hover { color: var(--accent); transform: translateY(-1px); }
 .dock-item.is-active { color: var(--on-accent); }
 .dock-item.is-active .ms { font-variation-settings: 'FILL' 1, 'wght' 500, 'GRAD' 0, 'opsz' 24; }
 .dock-item.is-active .ms { animation: dock-pop .5s var(--spring-soft); }

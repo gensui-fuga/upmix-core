@@ -32,6 +32,15 @@ pub fn read(path: &Path) -> Result<AudioBuffer> {
                 return Err(anyhow::Error::new(e).context("decoding FLAC block"));
             }
         }
+        // claxon 不校验帧头声道数与 STREAMINFO 是否一致；block.channel(ch) 在
+        // ch >= block.channels() 时直接越界 panic。坏文件应该给 Err，不是崩进程。
+        if block.channels() as usize != channels {
+            return Err(anyhow::anyhow!(
+                "FLAC 帧声道数 {} 与 STREAMINFO 的 {} 不一致（文件损坏）",
+                block.channels(),
+                channels
+            ));
+        }
         for (ch, chan) in data.iter_mut().enumerate() {
             chan.extend_from_slice(block.channel(ch as u32));
         }

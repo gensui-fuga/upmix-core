@@ -129,7 +129,11 @@ pub mod fileio {
                     }
                 })
             }
-            "wav" | "wave" => wav::read(path),
+            "wav" | "wave" => wav::read(path).or_else(|e| {
+                // hound 不认 8/20-bit、ADPCM、64-bit float、奇数长度附加 chunk 等
+                // 合法/常见的 WAV；和 FLAC 一样，失败就交给 ffmpeg 再试一次。
+                decode_with_ffmpeg(path).map_err(|_| e)
+            }),
             // 其他格式（mp3/m4a/ogg/aac…）交给自带 ffmpeg，反正它就在旁边。
             _ => decode_with_ffmpeg(path),
         }
