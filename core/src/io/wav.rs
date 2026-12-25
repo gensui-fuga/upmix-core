@@ -82,6 +82,16 @@ pub fn write(path: &Path, buf: &AudioBuffer, source: Option<&Path>) -> Result<()
     };
     let mut writer = hound::WavWriter::create(path, spec)
         .with_context(|| format!("creating WAV {}", path.display()))?;
+    // 标准 RIFF 的 data/RIFF 长度是 u32；超过 4 GiB 时 hound 会回绕（写出的
+    // 文件头长度错误，播放器损坏/只认前 4GB）。6 声道 24-bit/96kHz 约 41 分钟
+    // 就会撞上。与其写出一个坏文件，不如明确拒绝并让人改 FLAC。
+    let data_bytes = buf.num_frames() as u64 * buf.num_channels() as u64 * (bits as u64 / 8);
+    if data_bytes > (u32::MAX as u64).saturating_sub(1024) {
+        bail!(
+            "WAV 输出约 {:.2} GiB，超过 RIFF 的 4 GiB 上限；请改用 FLAC（--format flac），或先裁剪输入",
+            data_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+        );
+    }
     for v in buf.to_i32_interleaved(bits) {
         writer.write_sample(v).context("writing WAV sample")?;
     }

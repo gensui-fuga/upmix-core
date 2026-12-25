@@ -1,0 +1,4 @@
+node_modules/
+dist/
+renderer/preview-assets/
+*.log

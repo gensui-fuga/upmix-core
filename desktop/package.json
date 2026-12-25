@@ -1,0 +1,21 @@
+{
+  "name": "upmix-desktop",
+  "version": "2.0.0",
+  "private": true,
+  "description": "Upmix Desktop — 5.1 stereo upmixer GUI (Electron + Material You / Liquid Glass)",
+  "main": "main.js",
+  "author": "upmix-core",
+  "license": "MIT",
+  "scripts": {
+    "start": "electron .",
+    "preview": "python3 -m http.server 8765 --bind 127.0.0.1"
+  },
+  "dependencies": {
+    "@material/material-color-utilities": "^0.4.0"
+  },
+  "devDependencies": {
+    "@electron/packager": "^20.3.1",
+    "electron": "^44.0.0",
+    "esbuild": "^0.28.2"
+  }
+}

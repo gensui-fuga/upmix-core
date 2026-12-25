@@ -163,6 +163,59 @@ jobs:
             dist-ffmpeg
             models/*
 
+  desktop-linux:
+    # 新界面：Electron + Chromium Web 前端（旧 upmix-gui 仍在 linux job 构建，互不影响）。
+    runs-on: ubuntu-24.04
+    needs: [linux]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: upmix-linux
+          path: rust-art
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: 安装 npm 依赖（含 electron）
+        working-directory: desktop
+        run: npm ci --no-audit --no-fund
+
+      - name: 打包 Electron 应用
+        working-directory: desktop
+        run: |
+          set -eux
+          npx @electron/packager . Upmix --platform=linux --arch=x64 --out=dist --overwrite \
+            --asar --ignore='^/(dist|node_modules|renderer/preview-assets)($|/)'
+          ls -la dist
+
+      - name: 放进 Rust 核心、ffmpeg 与分离模型
+        run: |
+          set -eux
+          CORE=$(find rust-art -type f -name upmix-core | head -1)
+          FF=$(find rust-art -type f \( -name dist-ffmpeg -o -name ffmpeg \) | head -1)
+          test -n "$CORE" && test -n "$FF"
+          R=desktop/dist/Upmix-linux-x64/resources
+          mkdir -p "$R/bin"
+          cp "$CORE" "$R/bin/upmix-core"
+          cp "$FF" "$R/bin/ffmpeg"
+          chmod +x "$R/bin/upmix-core" "$R/bin/ffmpeg"
+          (cd "$R/bin" && ./upmix-core --prepare-model --outdir models)
+          test -d "$R/bin/models"
+
+      - name: 压缩
+        run: |
+          set -eux
+          tar czf upmix-desktop-linux-x64.tar.gz -C desktop/dist Upmix-linux-x64
+          ls -la upmix-desktop-linux-x64.tar.gz
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: upmix-desktop-linux
+          path: upmix-desktop-linux-x64.tar.gz
+
   windows:
     # ort 没有 x86_64-pc-windows-gnu 的预编译库，必须用 MSVC 原生构建。
     runs-on: windows-latest
