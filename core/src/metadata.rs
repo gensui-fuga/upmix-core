@@ -922,7 +922,7 @@ fn build_wav_extra_from_comments(comments: &[String]) -> Vec<u8> {
     let mut info = Vec::new();
     info.extend_from_slice(b"INFO");
     let mut seen_info_keys: Vec<[u8; 4]> = Vec::new();
-    for c in &comments {
+    for c in comments {
         let Some((k, v)) = c.split_once('=') else {
             continue;
         };
