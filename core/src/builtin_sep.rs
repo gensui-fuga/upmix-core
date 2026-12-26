@@ -3,7 +3,9 @@
 //! 优先走**离线路径**：从可执行文件旁边的 `models/` 读 manifest.json + *.onnx，
 //! 直接用 `stem_splitter_core::core::engine` 推理，全程不联网、不需要 Python。
 //!
-//! 只有本地没有模型时，才回退到 stem-splitter-core 的 `split_file`（那次会联网下模型）。
+//! 本地没有可用模型时直接报错（不联网、不自动下载）：要装模型先跑
+//! `upmix-core --prepare-model` 把它落到 models/。旧注释声称会回退到
+//! `split_file` 联网下载，实际代码从未这样做。
 
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
@@ -104,8 +106,12 @@ pub fn prepare_model(out_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// 找模型目录：优先程序旁边，再当前目录。
-fn model_dir() -> Option<PathBuf> {
+/// 引擎 `run_window_demucs` 写死的输入窗口长度（见 stem-splitter-core
+/// engine.rs 的 DEMUCS_T）；manifest.window 不一致时会在推理第一窗才报错。
+const ENGINE_WINDOW: usize = 343_980;
+
+/// 模型目录候选：优先程序旁边，再当前目录。
+fn model_candidates() -> Vec<PathBuf> {
     let mut cands: Vec<PathBuf> = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
@@ -113,26 +119,107 @@ fn model_dir() -> Option<PathBuf> {
         }
     }
     cands.push(PathBuf::from("models"));
-    cands.into_iter().find(|p| p.is_dir())
+    cands
 }
 
-/// 从本地目录装配一个 ModelHandle（manifest + onnx）。
-fn local_handle(dir: &Path) -> Option<stem_splitter_core::model::model_manager::ModelHandle> {
-    let manifest_txt = std::fs::read_to_string(dir.join("manifest.json")).ok()?;
-    let manifest: stem_splitter_core::ModelManifest = serde_json::from_str(&manifest_txt).ok()?;
-    // 模型文件可能是 .ort 也可能是 .onnx，一律取 manifest.json 之外的那个。
-    let model_file = std::fs::read_dir(dir)
-        .ok()?
-        .flatten()
-        .map(|e| e.path())
-        .find(|p| {
-            p.is_file()
-                && p.file_name()
-                    .and_then(|n| n.to_str())
-                    .map(|n| !n.eq_ignore_ascii_case("manifest.json"))
-                    .unwrap_or(false)
-        })?;
-    Some(stem_splitter_core::model::model_manager::ModelHandle {
+/// 从本地目录装配一个 ModelHandle（manifest + onnx/ort）。
+///
+/// 错误带上目录/文件路径与具体原因：旧实现全用 `.ok()?` 吞成一句话
+/// “models/ 里的 manifest.json 或 *.onnx 读不了”，不知道是哪个目录、缺什么。
+fn local_handle(dir: &Path) -> Result<ModelHandle> {
+    let manifest_path = dir.join("manifest.json");
+    let manifest_txt = std::fs::read_to_string(&manifest_path)
+        .with_context(|| format!("读取 {} 失败", manifest_path.display()))?;
+    let manifest: stem_splitter_core::ModelManifest = serde_json::from_str(&manifest_txt)
+        .with_context(|| format!("解析 {} 失败", manifest_path.display()))?;
+
+    // 优先按 manifest 的 entry/artifacts 定位模型文件；兼容 prepare_model 把文件
+    // 拷成 `<name>-<sha8>.<ext>` 的布局（文件名与 artifacts[].file 不同但含 sha8）。
+    let artifact = manifest.resolve_primary_artifact().ok();
+    let mut model_file: Option<PathBuf> = None;
+    if let Some(a) = &artifact {
+        let direct = dir.join(&a.file);
+        if direct.is_file() {
+            model_file = Some(direct);
+        } else {
+            let prefix: String = a.sha256.chars().take(8).collect();
+            if prefix.len() == 8 {
+                if let Ok(rd) = std::fs::read_dir(dir) {
+                    let mut hits: Vec<PathBuf> = rd
+                        .flatten()
+                        .map(|e| e.path())
+                        .filter(|p| {
+                            p.is_file()
+                                && p.file_name()
+                                    .and_then(|n| n.to_str())
+                                    .map(|n| {
+                                        !n.eq_ignore_ascii_case("manifest.json")
+                                            && n.contains(&prefix)
+                                    })
+                                    .unwrap_or(false)
+                        })
+                        .collect();
+                    hits.sort();
+                    if hits.len() == 1 {
+                        model_file = hits.pop();
+                    }
+                }
+            }
+        }
+    }
+    if model_file.is_none() {
+        // 没有 artifacts/entry 信息（或 entry 名对不上本地文件名）时：只有目录里
+        // 恰好一个非 manifest.json 的模型文件才接受；多个文件不瞎选。
+        let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
+            .with_context(|| format!("读取模型目录 {} 失败", dir.display()))?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_file()
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .map(|n| !n.eq_ignore_ascii_case("manifest.json"))
+                        .unwrap_or(false)
+            })
+            .collect();
+        files.sort();
+        match files.len() {
+            0 => anyhow::bail!("{} 里没有模型文件（只有 manifest.json）", dir.display()),
+            1 => model_file = files.pop(),
+            n => {
+                if artifact.is_some() {
+                    anyhow::bail!(
+                        "{} 有 {n} 个候选模型文件，按 manifest entry='{}' 无法唯一定位",
+                        dir.display(),
+                        manifest.entry
+                    );
+                }
+                eprintln!(
+                    "warning: {} 有 {n} 个候选模型文件且 manifest 未指定 entry，取字典序第一个 {}",
+                    dir.display(),
+                    files[0].display()
+                );
+                model_file = Some(files.remove(0));
+            }
+        }
+    }
+    let model_file =
+        model_file.ok_or_else(|| anyhow::anyhow!("{} 里找不到模型文件", dir.display()))?;
+    // 文件大小做便宜的一致性校验（sha256 需要新增依赖，本工作区没引 sha2，未做）。
+    if let Some(a) = &artifact {
+        if a.size_bytes > 0 {
+            let got = std::fs::metadata(&model_file).map(|m| m.len()).unwrap_or(0);
+            if got != a.size_bytes {
+                anyhow::bail!(
+                    "模型文件 {} 大小 {} 与 manifest 声明的 {} 不一致（不完整/被替换）",
+                    model_file.display(),
+                    got,
+                    a.size_bytes
+                );
+            }
+        }
+    }
+    Ok(ModelHandle {
         manifest,
         local_path: model_file,
     })
@@ -156,10 +243,62 @@ fn to_stereo_f32(buf: &AudioBuffer) -> (Vec<f32>, Vec<f32>) {
 /// 跑内置分离，返回四个 stem 的 PCM。
 /// 输入必须是 44.1kHz 立体声（调用方负责重采样）。
 pub fn separate(buf: &AudioBuffer) -> Result<StemAudio> {
-    let dir = model_dir().context(
-        "找不到 models/ 目录。发行包里自带它；如果是自己编译的，先跑 `upmix-core --prepare-model` 生成。",
-    )?;
-    let handle = local_handle(&dir).context("models/ 里的 manifest.json 或 *.onnx 读不了")?;
+    if buf.num_frames() == 0 {
+        anyhow::bail!("输入音频为空（0 帧），无法分离");
+    }
+    if buf.num_channels() != 2 {
+        anyhow::bail!(
+            "内置分离要求立体声输入（当前 {} 声道）；多声道源请先转立体声",
+            buf.num_channels()
+        );
+    }
+    if buf.sample_rate != 44100 {
+        anyhow::bail!(
+            "内置分离要求 44.1kHz 输入（当前 {} Hz，调用方应先重采样）",
+            buf.sample_rate
+        );
+    }
+
+    // 候选目录逐个尝试：不能因为 exe 旁边有个残缺的 models/ 就挡住 cwd/models
+    //（旧 model_dir 只看 is_dir）。
+    let cands = model_candidates();
+    let mut handle: Option<ModelHandle> = None;
+    let mut errs: Vec<String> = Vec::new();
+    for dir in &cands {
+        match local_handle(dir) {
+            Ok(h) => {
+                handle = Some(h);
+                break;
+            }
+            Err(e) => errs.push(format!("{}: {e:#}", dir.display())),
+        }
+    }
+    let handle = handle.ok_or_else(|| {
+        anyhow::anyhow!(
+            "找不到可用的 models/（发行包自带它；自己编译先跑 `upmix-core --prepare-model`）。尝试过：{}",
+            if errs.is_empty() {
+                cands
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join("；")
+            } else {
+                errs.join("；")
+            }
+        )
+    })?;
+    if handle.manifest.sample_rate != 44100 {
+        anyhow::bail!(
+            "模型 manifest.sample_rate={}（引擎要求 44100）",
+            handle.manifest.sample_rate
+        );
+    }
+    if handle.manifest.window != ENGINE_WINDOW {
+        anyhow::bail!(
+            "模型与引擎版本不匹配：manifest.window={}，引擎固定需要 {ENGINE_WINDOW}（请重新准备模型）",
+            handle.manifest.window
+        );
+    }
 
     // 引擎只拉一次。以前这里是裸调 preload：批量模式下每个文件都会重建一遍
     // ORT 会话（见 load_engine 的说明），Windows 上第二个文件就闪退。
@@ -184,17 +323,23 @@ pub fn separate(buf: &AudioBuffer) -> Result<StemAudio> {
     } else {
         mf.stems.clone()
     };
-    let idx_of = |key: &str, fallback: usize| -> usize {
+    // 不能按位置 fallback 猜四轨：stems 缺项时旧实现索引越界，换名时把 drums 当
+    // vocals 静默错位。必须四个名字都在，否则明确报错（列出实际 stems）。
+    let find_stem = |key: &str| -> Result<usize> {
         names
             .iter()
             .position(|n| n.eq_ignore_ascii_case(key))
-            .unwrap_or(fallback)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "模型 manifest.stems={names:?} 缺少 '{key}'；必须包含 vocals/drums/bass/other"
+                )
+            })
     };
     let (vi, di, bi, oi) = (
-        idx_of("vocals", 0),
-        idx_of("drums", 1),
-        idx_of("bass", 2),
-        idx_of("other", 3),
+        find_stem("vocals")?,
+        find_stem("drums")?,
+        find_stem("bass")?,
+        find_stem("other")?,
     );
 
     // 内存预警：整首 PCM 在内存里反复以 f32/f64 拷贝，30 分钟级输入会 OOM（Linux 上

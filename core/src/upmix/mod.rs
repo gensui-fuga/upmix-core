@@ -5,7 +5,7 @@
 //! from FFmpeg's `af_surround`). For every bin we estimate a 2-D position
 //! `(x, y)` from the inter-channel magnitude difference and phase difference:
 //!
-//! * `x`  = left/right panning  (`-1` left .. `+1` right)
+//! * `x`  = left/right panning  (`+1` left/L-dominant .. `-1` right/R-dominant)
 //! * `y`  = front/back          (`+1` correlated/front .. `-1` decorrelated/back)
 //!
 //! A power-law gain factor per output channel then distributes each bin. On top
@@ -225,13 +225,24 @@ pub fn decompose_bin(
         1.0
     };
 
+    // 每个相位的 sin/cos 只算一次：FL/BL 共用 l_phase、FR/BR 共用 r_phase、
+    // FC/LFE 共用 c_phase。旧实现 6 次 from_polar 重复算了 3 对三角。
+    let (ls, lc) = l_phase.sin_cos();
+    let (rs, rc) = r_phase.sin_cos();
+    let (cs, cc) = c_phase.sin_cos();
+    let fl = fl_mag * g;
+    let fr = fr_mag * g;
+    let fc = fc_mag * g;
+    let lfe = lfe_mag * g;
+    let bl = bl_mag * g;
+    let br = br_mag * g;
     [
-        Complex::from_polar(fl_mag * g, l_phase),
-        Complex::from_polar(fr_mag * g, r_phase),
-        Complex::from_polar(fc_mag * g, c_phase),
-        Complex::from_polar(lfe_mag * g, c_phase),
-        Complex::from_polar(bl_mag * g, l_phase),
-        Complex::from_polar(br_mag * g, r_phase),
+        Complex::new(fl * lc, fl * ls),
+        Complex::new(fr * rc, fr * rs),
+        Complex::new(fc * cc, fc * cs),
+        Complex::new(lfe * cc, lfe * cs),
+        Complex::new(bl * lc, bl * ls),
+        Complex::new(br * rc, br * rs),
     ]
 }
 
@@ -320,7 +331,10 @@ impl Upmixer {
     }
 
     /// Like [`Self::process`], but reports `progress(done_frames, total_frames)`
-    /// after every STFT frame so a UI can drive a progress bar.
+    /// after each processing batch (up to 24 callbacks, not every STFT frame;
+    /// the callback contract is batch-level). `done` is clamped to `total-1`
+    /// until the last batch so short inputs do not report 100% immediately.
+    /// An empty input reports `(0, 0)` once.
     pub fn process_with_progress<F: FnMut(usize, usize)>(
         &self,
         input: &AudioBuffer,
@@ -442,6 +456,9 @@ impl Upmixer {
         let batches = 24usize;
         let batch_samples = ((n + batches - 1) / batches).max(1);
         let total_frames = if n == 0 { 0 } else { (n + hop - 1) / hop };
+        if orig_n == 0 {
+            progress(0, 0);
+        }
 
         for bi in 0..batches {
             let bs = bi * batch_samples;
@@ -458,7 +475,13 @@ impl Upmixer {
                     let s1 = s0 + chunk.len() / N_OUT;
                     process_range(input_p, &consts, win, hop, bins, n, s0, s1, chunk);
                 });
-            progress((be + hop - 1) / hop, total_frames);
+            // 契约：批次回调，不是每帧。未到最后一个批次前不把 done 报到 total，
+            // 否则短输入（n<=hop，total=1）刚开始就显示 100%。
+            let mut done = (be + hop - 1) / hop;
+            if be < n {
+                done = done.min(total_frames.saturating_sub(1));
+            }
+            progress(done, total_frames);
         }
 
         // De-interleave into planar channels for post-processing.
@@ -469,6 +492,9 @@ impl Upmixer {
                 data[ch][s] = out_il[ps * N_OUT + ch];
             }
         }
+        // 去交织完成后立刻释放交错缓冲：旧实现让 out_il 和 planar data 一起
+        // 活到函数结束，48k/1h 场景白白多占 8GB+（长音频直接 OOM）。
+        drop(out_il);
 
         let mut result = AudioBuffer {
             sample_rate: sr,
@@ -477,6 +503,13 @@ impl Upmixer {
         };
 
         self.post_process(&mut result, input);
+        // 最后的防线：参数/输入都校验过，正常不会出现非有限样本；一旦出现
+        // 不能让它静默量化成 0（听起来是随机静音块），在这里明确报错。
+        for (ch, d) in result.data.iter().enumerate() {
+            if d.iter().any(|v| !v.is_finite()) {
+                bail!("upmix 输出第 {ch} 声道出现非有限样本（参数越界或内部错误）");
+            }
+        }
         Ok(result)
     }
 
@@ -484,12 +517,48 @@ impl Upmixer {
     /// headroom management.
     fn post_process(&self, buf: &mut AudioBuffer, input: &AudioBuffer) {
         let sr = buf.sample_rate as f64;
+        // 去相关频率的统一缩放因子：左右两条链必须用同一个比例，才能保留
+        // 两链之间的频率差（旧实现逐级各自 clamp，sr<=16k 时两侧最高级都堆到
+        // 0.45·sr 上重合，去相关设计被削弱）。9127 Hz 是右链最高级。
+        let ap_scale = if sr.is_finite() && sr > 0.0 {
+            (0.45 * sr / 9127.0).min(1.0)
+        } else {
+            1.0
+        };
 
         // LFE trim.
         let lg = 10f64.powf(self.cfg.lfe_gain_db / 20.0);
         if (lg - 1.0).abs() > f64::EPSILON {
             for v in buf.data[CH_LFE].iter_mut() {
                 *v *= lg;
+            }
+        }
+
+        // Down-mix compatibility: scale so an ITU-R BS.775 fold-down keeps the
+        // original stereo level (least-squares unity gain).
+        //
+        // 估计必须放在 Haas 延迟/全通/环绕增益之前：BS.775 下混用的是时间对齐的
+        // FL/FR/FC/环绕；旧实现先延迟+全通+增益再与未延迟的 input 做最小二乘，
+        // surround 项参考错位 12ms（全通还改了相位）。这里用未处理的环绕估计，
+        // 得到的标量 g 与后面的线性处理可交换，随后统一缩放。
+        if self.cfg.downmix_compat {
+            let k = std::f64::consts::FRAC_1_SQRT_2; // -3 dB
+            let n = buf.num_frames();
+            let mut num = 0.0f64;
+            let mut den = 0.0f64;
+            for i in 0..n {
+                let dml =
+                    buf.data[CH_FL][i] + k * buf.data[CH_FC][i] + k * buf.data[CH_BL][i];
+                let dmr =
+                    buf.data[CH_FR][i] + k * buf.data[CH_FC][i] + k * buf.data[CH_BR][i];
+                num += dml * input.data[0][i] + dmr * input.data[1][i];
+                den += dml * dml + dmr * dmr;
+            }
+            // num<=0（静音/完全反相）时没有有效增益可估，保持 1.0。
+            if den > 1e-18 && num > 0.0 {
+                // 限幅收窄：旧上限 +12dB 在极端反相场景会把整轨放大到削波。
+                let g = (num / den).clamp(0.2, 2.0);
+                buf.apply_gain(g);
             }
         }
 
@@ -502,8 +571,20 @@ impl Upmixer {
 
         // Surround decorrelation (different all-pass sets per side).
         if self.cfg.decorrelate {
-            let mut lchain = AllpassChain::new(sr, &[257.0, 1153.0, 3307.0, 7717.0]);
-            let mut rchain = AllpassChain::new(sr, &[331.0, 1427.0, 4129.0, 9127.0]);
+            let lf = [
+                257.0 * ap_scale,
+                1153.0 * ap_scale,
+                3307.0 * ap_scale,
+                7717.0 * ap_scale,
+            ];
+            let rf = [
+                331.0 * ap_scale,
+                1427.0 * ap_scale,
+                4129.0 * ap_scale,
+                9127.0 * ap_scale,
+            ];
+            let mut lchain = AllpassChain::new(sr, &lf);
+            let mut rchain = AllpassChain::new(sr, &rf);
             lchain.process_block(&mut buf.data[CH_BL]);
             rchain.process_block(&mut buf.data[CH_BR]);
         }
@@ -519,34 +600,54 @@ impl Upmixer {
             }
         }
 
-        // Down-mix compatibility: scale so an ITU-R BS.775 fold-down keeps the
-        // original stereo level (least-squares unity gain).
-        if self.cfg.downmix_compat {
-            let k = std::f64::consts::FRAC_1_SQRT_2; // -3 dB
-            let n = buf.num_frames();
-            let mut num = 0.0f64;
-            let mut den = 0.0f64;
-            for i in 0..n {
-                let dml =
-                    buf.data[CH_FL][i] + k * buf.data[CH_FC][i] + k * buf.data[CH_BL][i];
-                let dmr =
-                    buf.data[CH_FR][i] + k * buf.data[CH_FC][i] + k * buf.data[CH_BR][i];
-                num += dml * input.data[0][i] + dmr * input.data[1][i];
-                den += dml * dml + dmr * dmr;
-            }
-            if den > 1e-18 {
-                // 限幅收窄：旧上限 +12dB 在极端反相场景会把整轨放大到削波。
-                let g = (num / den).clamp(0.2, 2.0);
-                buf.apply_gain(g);
-            }
-        }
-
         match self.cfg.normalize {
-            NormalizeMode::None => {}
+            NormalizeMode::None => {
+                // "不处理电平" 在整数 PCM 上做不到无损：超幅样本会被饱和削波。
+                // 别静默：报出削波样本数，让用户知道该换 peak/limiter。
+                let clipped = buf
+                    .data
+                    .iter()
+                    .map(|ch| ch.iter().filter(|v| v.abs() > 1.0).count())
+                    .sum::<usize>();
+                if clipped > 0 {
+                    eprintln!(
+                        "warning: normalize=none: {clipped} 个样本超过满幅，写整数 PCM 时会被削波（改用 --normalize peak/limiter）"
+                    );
+                }
+            }
             NormalizeMode::Peak => {
-                let peak = buf.peak();
+                // 峰值判定排除 LFE：LFE 增益是独立调节的（BS.775 下混也不含 LFE），
+                // 它把峰值顶高时不能拖着另外 5 个声道一起衰减（旧实现含 LFE，
+                // 调高 LFE 增益会把整体响度/下混兼容性一起压掉）。
+                let mut peak = 0.0f64;
+                for (ch, ch_data) in buf.data.iter().enumerate() {
+                    if ch == CH_LFE {
+                        continue;
+                    }
+                    for v in ch_data {
+                        peak = peak.max(v.abs());
+                    }
+                }
                 if peak > 1.0 {
-                    buf.apply_gain(1.0 / peak);
+                    let g = 1.0 / peak;
+                    for (ch, ch_data) in buf.data.iter_mut().enumerate() {
+                        if ch == CH_LFE {
+                            continue;
+                        }
+                        for v in ch_data.iter_mut() {
+                            *v *= g;
+                        }
+                    }
+                }
+                // LFE 自身单独限幅（不反过来影响前面的 5 个声道）。
+                let lfe_peak = buf.data[CH_LFE]
+                    .iter()
+                    .fold(0.0f64, |m, &v| m.max(v.abs()));
+                if lfe_peak > 1.0 {
+                    let g = 1.0 / lfe_peak;
+                    for v in buf.data[CH_LFE].iter_mut() {
+                        *v *= g;
+                    }
                 }
             }
             NormalizeMode::Limiter => {
@@ -598,9 +699,20 @@ mod tests {
     }
 
     #[test]
-    fn stereo_position_right() {
+    fn stereo_position_positive_x_is_left() {
+        // 约定：x=+1 是左（L 更强），x=-1 是右（R 更强）。旧注释/测试名写反了；
+        // 同时断言声道归属，避免后人按错注释“修正”符号把左右颠倒。
         let (x, _) = stereo_position(1.0, 0.0);
-        assert!((x - 1.0).abs() < 1e-9);
+        assert!((x - 1.0).abs() < 1e-9, "+1 应对应左声道占优");
+        let (xr, _) = stereo_position(-1.0, 0.0);
+        assert!((xr + 1.0).abs() < 1e-9, "-1 应对应右声道占优");
+
+        let l = Complex::new(0.5, 0.0);
+        let zero = Complex::new(0.0, 0.0);
+        let left_only = decompose_bin(l, zero, &consts());
+        assert!(left_only[CH_FL].norm() > left_only[CH_FR].norm());
+        let right_only = decompose_bin(zero, l, &consts());
+        assert!(right_only[CH_FR].norm() > right_only[CH_FL].norm());
     }
 
     #[test]
@@ -666,6 +778,48 @@ mod tests {
         for ch in &out.data {
             assert!(ch.iter().all(|v| v.is_finite()), "non-finite sample");
         }
+    }
+
+    #[test]
+    fn peak_normalization_excludes_lfe() {
+        // LFE 峰值（2.0）只应压 LFE 自己（→1.0），不能把 FL/FR 一起衰减。
+        let input = AudioBuffer {
+            sample_rate: 48000,
+            bits_per_sample: 16,
+            data: vec![vec![0.0; 64], vec![0.0; 64]],
+        };
+        let mut buf = AudioBuffer {
+            sample_rate: 48000,
+            bits_per_sample: 16,
+            data: vec![
+                vec![0.5; 64],
+                vec![0.5; 64],
+                vec![0.2; 64],
+                vec![2.0; 64],
+                vec![0.1; 64],
+                vec![0.1; 64],
+            ],
+        };
+        let up = Upmixer::new(UpmixConfig {
+            normalize: NormalizeMode::Peak,
+            downmix_compat: false,
+            decorrelate: false,
+            lfe_gain_db: 0.0,
+            surround_gain_db: 0.0,
+            surround_delay_ms: 0.0,
+            ..Default::default()
+        });
+        up.post_process(&mut buf, &input);
+        assert!(
+            (buf.data[CH_FL][0] - 0.5).abs() < 1e-9,
+            "LFE 峰值不应衰减前置声道：FL={}",
+            buf.data[CH_FL][0]
+        );
+        assert!(
+            (buf.data[CH_LFE][0] - 1.0).abs() < 1e-9,
+            "LFE 应单独限幅到 1.0：LFE={}",
+            buf.data[CH_LFE][0]
+        );
     }
 
     /// 回归测试：快速模式的默认 LFE 不能弱到听不见。

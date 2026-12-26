@@ -22,7 +22,7 @@
       </div>
       <div class="top-actions">
         <span class="version-pill">v2.0</span>
-        <button class="icon-btn" id="btn-quick-theme" title="切换明暗"></button>
+        <button class="icon-btn" id="btn-quick-theme" title="切换明暗" aria-label="切换明暗主题"></button>
       </div>
     </header>
 
@@ -42,10 +42,10 @@
           <div class="field-row">
             <label class="field grow">
               <span class="ms" data-icon="folder_open"></span>
-              <input id="indir" type="text" placeholder="音乐文件夹" spellcheck="false" autocomplete="off">
+              <input id="indir" type="text" placeholder="音乐文件夹" aria-label="音乐文件夹" spellcheck="false" autocomplete="off">
             </label>
             <button class="btn soft" id="btn-pick-folder">选择</button>
-            <button class="btn ghost" id="btn-pick-files" title="选择单个音频文件"><span class="ms" data-icon="add"></span>文件</button>
+            <button class="btn ghost" id="btn-pick-files" title="选择音频文件（可多选）" aria-label="选择音频文件（可多选）"><span class="ms" data-icon="add"></span>文件</button>
           </div>
           <div class="file-list" id="file-list" role="listbox" aria-label="音频文件列表"></div>
           <div class="row between" id="row-batch">
@@ -55,14 +55,14 @@
             </label>
             <button class="text-btn" id="btn-outdir">输出：源文件旁</button>
           </div>
-          <p class="hint">支持 flac / wav / mp3 / m4a / ogg / opus 等，共 25 种格式。</p>
+          <p class="hint">支持 flac / wav / mp3 / m4a / ogg / opus 等，共 24 种格式。</p>
         </article>
 
         <article class="card" id="card-mode" data-img="1">
           <div class="card-head"><h2><span class="num">02</span><span class="ms" data-icon="auto_awesome"></span>模式</h2></div>
-          <div class="segmented" id="seg-mode" role="tablist">
-            <button data-mode="fast" class="on" role="tab"><span class="ms" data-icon="bolt"></span>快速 STFT</button>
-            <button data-mode="auto" role="tab"><span class="ms" data-icon="graphic_eq"></span>自动分离 Demucs</button>
+          <div class="segmented" id="seg-mode" role="tablist" aria-label="处理模式">
+            <button data-mode="fast" class="on" role="tab" aria-selected="true"><span class="ms" data-icon="bolt"></span>快速 STFT</button>
+            <button data-mode="auto" role="tab" aria-selected="false"><span class="ms" data-icon="graphic_eq"></span>自动分离 Demucs</button>
           </div>
           <p class="hint" id="mode-hint">秒级完成 · 相位/相关性估计，人声居中、环绕包围感</p>
         </article>
@@ -74,11 +74,11 @@
           </div>
 
           <div id="params-fast">
-            <div class="slider-row"><span>LFE 低频增益</span><input type="range" id="p-lfe-gain" min="-18" max="6" step="0.5"><i id="v-lfe-gain">-3 dB</i></div>
-            <div class="slider-row"><span>环绕增益</span><input type="range" id="p-sur-gain" min="-18" max="6" step="0.5"><i id="v-sur-gain">-3 dB</i></div>
-            <div class="slider-row"><span>环绕延迟</span><input type="range" id="p-sur-delay" min="0" max="40" step="1"><i id="v-sur-delay">12 ms</i></div>
-            <div class="slider-row"><span>人声聚焦</span><input type="range" id="p-vocal" min="0" max="9" step="0.5"><i id="v-vocal">2 dB</i></div>
-            <div class="chips-label">STFT 窗长</div>
+            <div class="slider-row"><span>LFE 低频增益</span><input type="range" id="p-lfe-gain" aria-label="LFE 低频增益" min="-18" max="6" step="0.5"><i id="v-lfe-gain">-3 dB</i></div>
+            <div class="slider-row"><span>环绕增益</span><input type="range" id="p-sur-gain" aria-label="环绕增益" min="-18" max="6" step="0.5"><i id="v-sur-gain">-3 dB</i></div>
+            <div class="slider-row"><span>环绕延迟</span><input type="range" id="p-sur-delay" aria-label="环绕延迟（毫秒）" min="0" max="40" step="1"><i id="v-sur-delay">12 ms</i></div>
+            <div class="slider-row"><span>人声聚焦</span><input type="range" id="p-vocal" aria-label="人声聚焦（dB）" min="0" max="9" step="0.5"><i id="v-vocal">2 dB</i></div>
+            <div class="chips-label">STFT 窗长（采样点，越大越平滑也越慢）</div>
             <div class="chips" id="chips-win">
               <button data-win="1024">1024</button><button data-win="2048">2048</button>
               <button data-win="4096">4096</button><button data-win="8192">8192</button>
@@ -86,12 +86,12 @@
           </div>
 
           <div id="params-auto" hidden>
-            <div class="slider-row"><span>人声聚焦</span><input type="range" id="a-vocal-center" min="0" max="1.5" step="0.05"><i id="va-vocal-center">1.00</i></div>
-            <div class="slider-row"><span>人声宽度</span><input type="range" id="a-vocal-width" min="0" max="0.8" step="0.05"><i id="va-vocal-width">0.30</i></div>
-            <div class="slider-row"><span>鼓居中</span><input type="range" id="a-drum-center" min="0" max="0.8" step="0.05"><i id="va-drum-center">0.15</i></div>
-            <div class="slider-row"><span>环绕量</span><input type="range" id="a-other-surround" min="0" max="1.5" step="0.05"><i id="va-other-surround">0.60</i></div>
-            <div class="slider-row"><span>LFE 增益</span><input type="range" id="a-lfe-gain" min="-18" max="6" step="0.5"><i id="va-lfe-gain">-3 dB</i></div>
-            <div class="slider-row"><span>LFE 分频</span><input type="range" id="a-lfe-hz" min="60" max="250" step="5"><i id="va-lfe-hz">150 Hz</i></div>
+            <div class="slider-row"><span>人声聚焦</span><input type="range" id="a-vocal-center" aria-label="自动模式人声聚焦量" min="0" max="1.5" step="0.05"><i id="va-vocal-center">1.00</i></div>
+            <div class="slider-row"><span>人声宽度</span><input type="range" id="a-vocal-width" aria-label="人声宽度" min="0" max="0.8" step="0.05"><i id="va-vocal-width">0.30</i></div>
+            <div class="slider-row"><span>鼓居中</span><input type="range" id="a-drum-center" aria-label="鼓居中量" min="0" max="0.8" step="0.05"><i id="va-drum-center">0.15</i></div>
+            <div class="slider-row"><span>环绕量</span><input type="range" id="a-other-surround" aria-label="环绕量" min="0" max="1.5" step="0.05"><i id="va-other-surround">0.60</i></div>
+            <div class="slider-row"><span>LFE 增益</span><input type="range" id="a-lfe-gain" aria-label="自动模式 LFE 增益（dB）" min="-18" max="6" step="0.5"><i id="va-lfe-gain">-3 dB</i></div>
+            <div class="slider-row"><span>LFE 分频</span><input type="range" id="a-lfe-hz" aria-label="LFE 分频（Hz）" min="60" max="250" step="5"><i id="va-lfe-hz">150 Hz</i></div>
             <label class="switch-row" style="margin-top:8px">
               <span class="switch" id="sw-keep-stems" role="switch" tabindex="0" aria-label="保留 stems"></span>
               <span>保留分离出的 stems</span>
@@ -128,7 +128,7 @@
           <div class="card-head"><h2>三步上手</h2></div>
           <ol class="steps">
             <li><div class="step-n">1</div><div><b>选音源</b><p>点「选择」选音乐文件夹，或点列表里的歌；也可以把音频拖进窗口。</p></div></li>
-            <li><div class="step-n">2</div><div><b>选模式</b><p>快速模式秒级出结果；自动模式用 Demucs 分离四轨再路由，质量更好、首次需下载模型。</p></div></li>
+            <li><div class="step-n">2</div><div><b>选模式</b><p>快速模式秒级出结果；自动模式用 Demucs 分离四轨再路由，质量更好；模型随安装包附带，离线可用。</p></div></li>
             <li><div class="step-n">3</div><div><b>开始重混</b><p>输出 <code>歌名_5.1.flac</code>，默认放在源文件旁；可在设置里改输出目录。</p></div></li>
           </ol>
         </article>
@@ -170,23 +170,23 @@
 
         <article class="card">
           <div class="card-head"><h2>玻璃材质</h2></div>
-          <div class="segmented" id="seg-glass" role="tablist">
-            <button data-glass="none">无玻璃</button>
-            <button data-glass="frosted">磨砂玻璃</button>
-            <button data-glass="liquid" class="on">液态玻璃</button>
+          <div class="segmented" id="seg-glass" role="tablist" aria-label="玻璃材质">
+            <button data-glass="none" role="tab" aria-selected="false">无玻璃</button>
+            <button data-glass="frosted" role="tab" aria-selected="false">磨砂玻璃</button>
+            <button data-glass="liquid" class="on" role="tab" aria-selected="true">液态玻璃</button>
           </div>
-          <p class="hint">无玻璃：不透明实色；磨砂玻璃：Google 风大半径背景模糊（<code>backdrop-filter: blur(32px) saturate(185%)</code>）+ 半透明色 + 白描边；液态玻璃：FlClash ultra——圆角 bevel 折射（60px 深度 / 20px 宽）、色散、rim 高光、发丝线与 haze 预模糊。</p>
+          <p class="hint">无玻璃：不透明实色；磨砂玻璃：Google 风大半径背景模糊（<code>backdrop-filter: blur(32px) saturate(185%)</code>）+ 半透明色 + 白描边；液态玻璃：FlClash ultra——圆角 bevel 折射（70px 深度 / 22px 宽）、色散、rim 高光、发丝线与 haze 预模糊。</p>
         </article>
 
         <article class="card">
           <div class="card-head">
             <h2>莫奈取色 <span class="badge-soft">Material You</span></h2>
-            <span class="switch" id="sw-monet" role="switch" tabindex="0" aria-label="莫奈取色"></span>
+            <span class="switch" id="sw-monet" role="switch" tabindex="0" aria-label="莫奈取色" aria-checked="true"></span>
           </div>
           <div class="chips-label">取色来源</div>
           <div class="chips" id="monet-sources">
-            <button data-src="wallpaper">壁纸</button>
-            <button data-src="cards">卡片图片</button>
+            <button data-src="wallpaper" aria-pressed="true">壁纸</button>
+            <button data-src="cards" aria-pressed="true">卡片图片</button>
           </div>
           <div class="seed-row">
             <span class="seed-dot" id="seed-dot"></span>
@@ -195,7 +195,7 @@
             <span class="spacer"></span>
             <span class="muted-small" id="monet-state">已启用</span>
           </div>
-          <p class="hint">从图片取种子色 → Material Color Utilities 生成完整 M3 调色板（primary / container / surface 角色），整界面随之变色。</p>
+          <p class="hint">从图片取种子色 → Material Color Utilities 生成 M3 强调色调色板（primary / primaryContainer → 界面强调色）。可同时开启「壁纸」与「卡片图片」，壁纸来源优先；纯灰/中性色图片回退到主题默认强调色。</p>
         </article>
 
         <article class="card">
@@ -203,34 +203,34 @@
           <div class="img-row" data-img="wallpaper">
             <div class="img-thumb" id="thumb-wallpaper"></div>
             <div class="img-meta"><b>壁纸</b><span id="wallpaper-name">渐变（默认）</span></div>
-            <button class="btn mini" data-pick="wallpaper">选择</button>
-            <button class="icon-mini" data-clear="wallpaper" title="清除"><span class="ms" data-icon="close"></span></button>
+            <button class="btn mini" data-pick="wallpaper" aria-label="选择壁纸图片">选择</button>
+            <button class="icon-mini" data-clear="wallpaper" title="清除" aria-label="清除壁纸图片"><span class="ms" data-icon="close" aria-hidden="true"></span></button>
           </div>
           <div class="img-row" data-img="0">
             <div class="img-thumb" id="thumb-card-0"></div>
             <div class="img-meta"><b>音源卡片</b><span id="card-name-0">未设置</span></div>
-            <button class="btn mini" data-pick="0">选择</button>
-            <button class="icon-mini" data-clear="0" title="清除"><span class="ms" data-icon="close"></span></button>
+            <button class="btn mini" data-pick="0" aria-label="为音源卡片选择图片">选择</button>
+            <button class="icon-mini" data-clear="0" title="清除" aria-label="清除音源卡片图片"><span class="ms" data-icon="close" aria-hidden="true"></span></button>
           </div>
           <div class="img-row" data-img="1">
             <div class="img-thumb" id="thumb-card-1"></div>
             <div class="img-meta"><b>模式卡片</b><span id="card-name-1">未设置</span></div>
-            <button class="btn mini" data-pick="1">选择</button>
-            <button class="icon-mini" data-clear="1" title="清除"><span class="ms" data-icon="close"></span></button>
+            <button class="btn mini" data-pick="1" aria-label="为模式卡片选择图片">选择</button>
+            <button class="icon-mini" data-clear="1" title="清除" aria-label="清除模式卡片图片"><span class="ms" data-icon="close" aria-hidden="true"></span></button>
           </div>
           <div class="img-row" data-img="2">
             <div class="img-thumb" id="thumb-card-2"></div>
             <div class="img-meta"><b>参数卡片</b><span id="card-name-2">未设置</span></div>
-            <button class="btn mini" data-pick="2">选择</button>
-            <button class="icon-mini" data-clear="2" title="清除"><span class="ms" data-icon="close"></span></button>
+            <button class="btn mini" data-pick="2" aria-label="为参数卡片选择图片">选择</button>
+            <button class="icon-mini" data-clear="2" title="清除" aria-label="清除参数卡片图片"><span class="ms" data-icon="close" aria-hidden="true"></span></button>
           </div>
           <div class="img-row" data-img="3">
             <div class="img-thumb" id="thumb-card-3"></div>
             <div class="img-meta"><b>运行卡片</b><span id="card-name-3">未设置</span></div>
-            <button class="btn mini" data-pick="3">选择</button>
-            <button class="icon-mini" data-clear="3" title="清除"><span class="ms" data-icon="close"></span></button>
+            <button class="btn mini" data-pick="3" aria-label="为运行卡片选择图片">选择</button>
+            <button class="icon-mini" data-clear="3" title="清除" aria-label="清除运行卡片图片"><span class="ms" data-icon="close" aria-hidden="true"></span></button>
           </div>
-          <div class="slider-row"><span>卡片透明度</span><input type="range" id="rng-alpha" min="40" max="100" step="1"><i id="val-alpha">90%</i></div>
+          <div class="slider-row"><span>卡片透明度</span><input type="range" id="rng-alpha" aria-label="卡片透明度" min="40" max="100" step="1"><i id="val-alpha">90%</i></div>
         </article>
 
         <article class="card">
@@ -238,7 +238,7 @@
           <div class="row between">
             <label class="switch-row"><span class="switch" id="sw-reduce" role="switch" tabindex="0" aria-label="减少动效"></span><span>减少动效</span></label>
             <div class="segmented small" id="seg-speed">
-              <button data-speed="0.5">0.5×</button><button data-speed="1" class="on">1×</button><button data-speed="1.5">1.5×</button>
+              <button data-speed="0.5" aria-pressed="false">0.5×</button><button data-speed="1" class="on" aria-pressed="true">1×</button><button data-speed="1.5" aria-pressed="false">1.5×</button>
             </div>
           </div>
           <p class="hint">动画参数取自 M3 Expressive / Launcher3 / SystemUI：弹簧、时长分级、手势阈值 0.5；减少动效后位移与缩放归零，仅保留≤120ms 淡入。</p>
@@ -247,11 +247,11 @@
         <article class="card">
           <div class="card-head"><h2>输出</h2></div>
           <div class="field-row">
-            <label class="field grow"><span class="ms" data-icon="folder_open"></span><input id="outdir" type="text" placeholder="留空 = 源文件旁" spellcheck="false" autocomplete="off"></label>
+            <label class="field grow"><span class="ms" data-icon="folder_open"></span><input id="outdir" type="text" placeholder="留空 = 源文件旁" aria-label="输出文件夹" spellcheck="false" autocomplete="off"></label>
             <button class="btn soft" id="btn-pick-outdir">选择</button>
           </div>
           <div class="segmented small" id="seg-format">
-            <button data-fmt="flac" class="on">FLAC</button><button data-fmt="wav">WAV</button>
+            <button data-fmt="flac" class="on" aria-pressed="true">FLAC</button><button data-fmt="wav" aria-pressed="false">WAV</button>
           </div>
         </article>
 
@@ -259,7 +259,7 @@
           <div class="card-head"><h2>诊断日志</h2></div>
           <p class="hint">主进程与 upmix-core 的全部输出（含每次运行使用的命令行）按天写到 <code>userData/logs/upmix-*.log</code>。出问题时把这段日志保存下来。</p>
           <div class="field-row">
-            <label class="field grow"><span class="ms" data-icon="folder_open"></span><input id="log-path" type="text" readonly spellcheck="false" placeholder="日志文件"></label>
+            <label class="field grow"><span class="ms" data-icon="folder_open"></span><input id="log-path" type="text" readonly aria-label="日志文件路径" spellcheck="false" placeholder="日志文件"></label>
             <button class="btn soft" id="btn-open-logs">打开日志</button>
           </div>
         </article>

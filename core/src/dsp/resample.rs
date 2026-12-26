@@ -2,23 +2,46 @@
 
 use crate::io::pcm::AudioBuffer;
 
-/// 把 `buf` 重采样到 `target_sr`。采样率相同或空输入直接原样返回。
+/// 把 `buf` 重采样到 `target_sr`。采样率相同、采样率为 0 或 0 通道直接原样返回；
+/// 有通道但 0 帧时返回同形空缓冲（采样率改成 `target_sr`）。
 pub fn resample(buf: &AudioBuffer, target_sr: u32) -> AudioBuffer {
     let src_sr = buf.sample_rate;
-    if src_sr == target_sr || src_sr == 0 || target_sr == 0 || buf.data.is_empty() {
+    if src_sr == target_sr || src_sr == 0 || target_sr == 0 {
+        return buf.clone();
+    }
+    if buf.data.is_empty() {
+        return AudioBuffer {
+            sample_rate: target_sr,
+            bits_per_sample: buf.bits_per_sample,
+            data: Vec::new(),
+        };
+    }
+    let frames_in = buf.data[0].len();
+    if frames_in == 0 {
+        // 空帧也要把采样率标成目标值（旧实现 clone 后 sample_rate 还是源采样率）。
+        return AudioBuffer {
+            sample_rate: target_sr,
+            bits_per_sample: buf.bits_per_sample,
+            data: buf.data.iter().map(|_| Vec::new()).collect(),
+        };
+    }
+    // 通道不等长时后面的 ch[base+k] 会越界 panic；这个函数没有 Result 出口，
+    // 至少不要崩（调用方应当先 validate）。
+    if buf.data.iter().any(|c| c.len() != frames_in) {
+        eprintln!("warning: resample: 各通道长度不一致，原样返回未重采样");
         return buf.clone();
     }
     let ratio = target_sr as f64 / src_sr as f64;
-    let frames_in = buf.data[0].len();
-    if frames_in == 0 {
-        return buf.clone();
-    }
-    let frames_out = ((frames_in as f64) * ratio).round() as usize;
+    // 非空输入至少要产出 1 帧：192k→44.1k 时 1~2 帧输入 round 出来是 0，
+    // 旧实现会静默返回空声（短片段/分块处理会整段丢）。
+    let frames_out = (((frames_in as f64) * ratio).round() as usize).max(1);
     // 降采样时把 sinc 截止频率压到目标奈奎斯特，避免混叠。
     let cutoff = ratio.min(1.0);
     // 抽头数随 1/cutoff 增长；上采样也至少 32 抽头（16 抽头上采样在近 Nyquist 有镜像/调制失真）。
     let taps: i64 = (((32.0 / cutoff).ceil() as i64) + 1) & !1;
-    let taps = taps.clamp(32, 512);
+    // 上限从 512 提到 2048：极端降采样比例（<1/32）下 512 抽头会把 sinc 主瓣
+    // 截断、混叠抑制从 -39dB 退化到 -23dB；2048 覆盖到 1/64 比例。
+    let taps = taps.clamp(32, 2048);
     let tt = taps as usize;
     let half = taps as f64 / 2.0;
     let pi = std::f64::consts::PI;
@@ -161,5 +184,22 @@ mod tests {
         assert_eq!(r.sample_rate, 24000);
         let same = resample(&b, 48000);
         assert_eq!(same.data[0], b.data[0], "同采样率不该改动数据");
+    }
+
+    #[test]
+    fn short_and_empty_inputs_keep_target_sample_rate() {
+        // 非空但极短：1 帧输入在 192k→44.1k 下也会产出 1 帧，而不是空 Vec。
+        let b = one_channel(192000, 1, |_| 0.5);
+        let r = resample(&b, 44100);
+        assert_eq!(r.sample_rate, 44100);
+        assert_eq!(r.data[0].len(), 1, "1 帧输入不能变成 0 帧输出");
+        assert!((r.data[0][0] - 0.5).abs() < 1e-9);
+
+        // 0 帧输入：采样率要标成 target_sr（旧实现 clone 保留源采样率）。
+        let e = one_channel(48000, 0, |_| 0.0);
+        let re = resample(&e, 96000);
+        assert_eq!(re.sample_rate, 96000);
+        assert_eq!(re.num_channels(), 1);
+        assert_eq!(re.num_frames(), 0);
     }
 }

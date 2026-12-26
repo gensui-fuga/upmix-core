@@ -87,9 +87,9 @@ pub fn parse_vorbis(payload: &[u8]) -> Vec<String> {
     for _ in 0..count {
         let Some(clen) = rd_u32(&mut p) else { break };
         let end = (p + clen as usize).min(payload.len());
-        if let Ok(s) = std::str::from_utf8(&payload[p..end]) {
-            out.push(s.to_string());
-        }
+        // 旧实现遇到非 UTF-8（老工具写的 Latin-1 标签）整条静默丢弃；改成
+        // lossy 替换非法字节，至少让标签还在、用户能看出是编码问题。
+        out.push(String::from_utf8_lossy(&payload[p..end]).into_owned());
         p = end;
     }
     out
@@ -119,6 +119,9 @@ const CONTAINER_NOISE: &[&str] = &[
     "vendor_id",
     "language",
     "creation_time",
+    // ffmpeg 作为 donor 时必然重写 encoder（如 Lavf63.16.100），原编码器信息
+    // 本来也丢了；不滤掉会把 ffmpeg 版本号写进用户的输出标签。
+    "encoder",
 ];
 
 fn is_container_noise(comment: &str) -> bool {
@@ -165,9 +168,17 @@ pub fn build_output_blocks(source: &[Block], extra_tags: &[String]) -> Vec<Block
         }
     }
     for t in extra_tags {
-        if !comments.iter().any(|c| c.eq_ignore_ascii_case(t)) {
-            comments.push(t.clone());
+        // 按 key（ASCII 不区分大小写）覆盖：只做整串去重时，源里的
+        // WAVEFORMATEXTENSIBLE_CHANNEL_MASK=0x0003 与 extra 的 =0x003F 会并存
+        // （旧掩码排在前面，ffmpeg 取第一条就标错布局）。现在同 key 旧条先删。
+        if let Some((key, _)) = t.split_once('=') {
+            comments.retain(|c| {
+                c.split_once('=')
+                    .map(|(k, _)| !k.trim().eq_ignore_ascii_case(key.trim()))
+                    .unwrap_or(true)
+            });
         }
+        comments.push(t.clone());
     }
     out.insert(0, (T_VORBIS_COMMENT, build_vorbis("upmix-core", &comments)));
     out
@@ -177,41 +188,18 @@ pub fn build_output_blocks(source: &[Block], extra_tags: &[String]) -> Vec<Block
 /// STREAMINFO and audio frames, but replace every other metadata block with the
 /// merged set from `source` plus `extra_tags`. This is how tags, cover art and
 /// lyrics survive into the upmixed file, regardless of which encoder ran.
+/// Rewrite the metadata section of an already-encoded FLAC file: keep its
+/// STREAMINFO (and the encoder's own SEEKTABLE) and audio frames, but replace
+/// every other metadata block with the merged set from `source` plus
+/// `extra_tags`.
+///
+/// 流式：只把 metadata 头读进内存，音频用 `io::copy` 拷到同目录临时文件，
+/// 成功后 rename 覆盖。旧实现把整份 FLAC 读成 Vec、再建一份等大的 out 后
+/// `std::fs::write` 直接截断目标——峰值 2N 内存，写失败还会毁掉已编好的输出。
 pub fn inject_into_flac(path: &Path, source: Option<&Path>, extra_tags: &[String]) -> Result<()> {
-    let data = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-    if data.len() < 4 || &data[0..4] != b"fLaC" {
-        bail!("{} is not a FLAC file", path.display());
-    }
+    use std::io::{Seek, SeekFrom, Write};
 
-    let mut pos = 4usize;
-    let mut streaminfo: Option<Vec<u8>> = None;
-    loop {
-        if pos + 4 > data.len() {
-            bail!("truncated FLAC metadata");
-        }
-        let head = &data[pos..pos + 4];
-        let last = head[0] & 0x80 != 0;
-        let typ = head[0] & 0x7F;
-        let len = ((head[1] as usize) << 16) | ((head[2] as usize) << 8) | head[3] as usize;
-        let body_start = pos + 4;
-        let body_end = body_start + len;
-        if body_end > data.len() {
-            bail!("truncated FLAC metadata body");
-        }
-        if typ == 0 {
-            streaminfo = Some(data[body_start..body_end].to_vec());
-        }
-        pos = body_end;
-        if last {
-            break;
-        }
-    }
-    let audio = &data[pos..];
-    let si = streaminfo.ok_or_else(|| anyhow::anyhow!("FLAC has no STREAMINFO"))?;
-
-    // 源元数据读不到时不再静默降级成“空元数据”——那正是标签全丢的成因。
-    // 但我们也不能因此让整次转换失败：音频已经编码好了，丢掉它更糟。所以
-    // 退化成“只写自己的标签 + 打一条警告”。
+    // 先抽源元数据（此时还没碰输出文件；即使 source==path 也能读到旧标签）。
     let src_blocks = match source {
         Some(p) => match load_source_blocks(p) {
             Ok(b) => b,
@@ -225,32 +213,135 @@ pub fn inject_into_flac(path: &Path, source: Option<&Path>, extra_tags: &[String
         },
         None => Vec::new(),
     };
-    let blocks = build_output_blocks(&src_blocks, extra_tags);
+    let mut blocks = build_output_blocks(&src_blocks, extra_tags);
 
-    let mut out = Vec::with_capacity(data.len() + 64);
-    out.extend_from_slice(b"fLaC");
-    // STREAMINFO
+    // 只读目标文件的 metadata 头；audio 起点之后的内容原样复制。
+    let mut f = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let mut magic = [0u8; 4];
+    f.read_exact(&mut magic)
+        .with_context(|| format!("reading FLAC magic of {}", path.display()))?;
+    if &magic != b"fLaC" {
+        bail!("{} is not a FLAC file", path.display());
+    }
+    let mut streaminfo: Option<Vec<u8>> = None;
+    let mut seektable: Option<Vec<u8>> = None;
+    loop {
+        let mut head = [0u8; 4];
+        f.read_exact(&mut head)
+            .with_context(|| format!("reading FLAC metadata header of {}", path.display()))?;
+        let last = head[0] & 0x80 != 0;
+        let typ = head[0] & 0x7F;
+        let len = ((head[1] as usize) << 16) | ((head[2] as usize) << 8) | head[3] as usize;
+        match typ {
+            0 => {
+                let mut body = vec![0u8; len];
+                f.read_exact(&mut body)?;
+                streaminfo = Some(body);
+            }
+            3 => {
+                // 保留本次编码器自己写的 SEEKTABLE：它的 stream offset 是相对
+                // 首帧起点的字节偏移，metadata 变长后依然有效（旧实现一律丢弃）。
+                let mut body = vec![0u8; len];
+                f.read_exact(&mut body)?;
+                seektable = Some(body);
+            }
+            _ => {
+                f.seek(SeekFrom::Current(len as i64))
+                    .with_context(|| {
+                        format!("skipping FLAC metadata block of {}", path.display())
+                    })?;
+            }
+        }
+        if last {
+            break;
+        }
+    }
+    let audio_start = f.stream_position().context("querying FLAC audio offset")?;
+    let si = streaminfo.ok_or_else(|| anyhow::anyhow!("FLAC has no STREAMINFO"))?;
+    if let Some(sk) = seektable {
+        // 排在 STREAMINFO 之后、VORBIS_COMMENT 之前（FLAC 推荐的块顺序）。
+        blocks.insert(0, (3, sk));
+    }
+
+    // 序列化 metadata（体积小）；每个块 payload 必须 <= 24-bit 长度上限。
+    let mut meta: Vec<u8> = Vec::new();
+    meta.extend_from_slice(b"fLaC");
     let si_last = blocks.is_empty();
-    out.push(if si_last { 0x80 } else { 0x00 });
-    out.extend_from_slice(&[
+    if si.len() > 0xFF_FFFF {
+        bail!("FLAC STREAMINFO 过大（{} 字节）", si.len());
+    }
+    meta.push(if si_last { 0x80 } else { 0x00 });
+    meta.extend_from_slice(&[
         (si.len() >> 16) as u8,
         (si.len() >> 8) as u8,
         si.len() as u8,
     ]);
-    out.extend_from_slice(&si);
-    // our blocks
+    meta.extend_from_slice(&si);
     for (i, (typ, payload)) in blocks.iter().enumerate() {
-        let last = i == blocks.len() - 1;
-        out.push(if last { 0x80 } else { 0x00 } | (typ & 0x7F));
-        out.extend_from_slice(&[
+        if payload.len() > 0xFF_FFFF {
+            bail!(
+                "FLAC metadata 块（type {typ}）{} 字节超过 24-bit 长度上限（16777215）；拒绝写出损坏文件",
+                payload.len()
+            );
+        }
+        let last = i + 1 == blocks.len();
+        meta.push(if last { 0x80 } else { 0x00 } | (typ & 0x7F));
+        meta.extend_from_slice(&[
             (payload.len() >> 16) as u8,
             (payload.len() >> 8) as u8,
             payload.len() as u8,
         ]);
-        out.extend_from_slice(payload);
+        meta.extend_from_slice(payload);
     }
-    out.extend_from_slice(audio);
-    std::fs::write(path, out).with_context(|| format!("writing {}", path.display()))?;
+
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("out.flac");
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = dir.join(format!(
+        ".{fname}.upmix-meta-{}-{nanos}.tmp",
+        std::process::id()
+    ));
+    let write_res = (|| -> Result<()> {
+        let mut out = File::create(&tmp)
+            .with_context(|| format!("creating temp FLAC {}", tmp.display()))?;
+        out.write_all(&meta).context("writing FLAC metadata")?;
+        f.seek(SeekFrom::Start(audio_start))
+            .context("seeking to FLAC audio")?;
+        std::io::copy(&mut f, &mut out).context("copying FLAC audio frames")?;
+        out.flush().context("flushing temp FLAC")?;
+        Ok(())
+    })();
+    drop(f);
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    let rename_res: Result<()> = (|| {
+        #[cfg(windows)]
+        {
+            if std::fs::rename(&tmp, path).is_err() {
+                // Windows 的 rename 不能覆盖已存在文件。
+                let _ = std::fs::remove_file(path);
+                return std::fs::rename(&tmp, path)
+                    .with_context(|| format!("replacing {}", path.display()));
+            }
+            Ok(())
+        }
+        #[cfg(not(windows))]
+        {
+            std::fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))
+        }
+    })();
+    if let Err(e) = rename_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
     Ok(())
 }
 
@@ -273,6 +364,14 @@ fn unique_temp(tag: &str, ext: &str) -> PathBuf {
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     std::env::temp_dir().join(format!("upmix-{tag}-{}-{nanos}.{ext}", std::process::id()))
+}
+
+/// 临时文件 RAII：panic 展开或提前 `?` 返回都会删掉文件。
+struct TempFileGuard(PathBuf);
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 /// 把任意格式的源抽成一个极小的“元数据捐赠者”FLAC（0.1 秒音频 + 全部标签 +
@@ -308,7 +407,16 @@ pub fn make_metadata_donor(src: &Path) -> Result<PathBuf> {
         .arg(&out)
         .output();
     match res {
-        Ok(o) if o.status.success() && out.exists() => Ok(out),
+        Ok(o) if o.status.success() && out.exists() => {
+            // donor 里可能有封面/歌词；默认 umask 下是 0644，同一台机器的其他
+            // 用户能直接读。收紧到 0600（失败也无所谓，只是权限收紧）。
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o600));
+            }
+            Ok(out)
+        }
         Ok(o) => {
             let _ = std::fs::remove_file(&out);
             bail!(
@@ -324,21 +432,230 @@ pub fn make_metadata_donor(src: &Path) -> Result<PathBuf> {
     }
 }
 
-/// 读任意格式源的元数据块：FLAC 直接读，其他格式先抽捐赠者再读。
+/// 读任意格式源的元数据块：FLAC / WAV 直接读（按魔数判断，不看扩展名），
+/// 其他格式或本地解析失败时先抽捐赠者（ffmpeg）再读。
 pub fn load_source_blocks(src: &Path) -> Result<Vec<Block>> {
-    let is_flac = src
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.eq_ignore_ascii_case("flac"))
-        .unwrap_or(false);
-    if is_flac {
-        // FLAC 源不需要绕 ffmpeg，既快又不依赖外部程序。
-        return read_flac_blocks(src);
+    let mut f = File::open(src).with_context(|| format!("opening {}", src.display()))?;
+    let mut magic = [0u8; 4];
+    let have_magic = f.read_exact(&mut magic).is_ok();
+    drop(f);
+    if have_magic {
+        if &magic == b"fLaC" {
+            // FLAC 源不需要绕 ffmpeg，既快又不依赖外部程序。
+            if let Ok(blocks) = read_flac_blocks(src) {
+                return Ok(blocks);
+            }
+            // 前面是 fLaC 但解析失败（损坏/异常块）→ 落到下面的 donor，让 ffmpeg 容错再试。
+        } else if &magic == b"RIFF" {
+            // WAV 的 LIST/INFO 与 id3 块本地解析，不需要 ffmpeg 抽捐赠者。
+            if let Ok(blocks) = read_wav_blocks(src) {
+                return Ok(blocks);
+            }
+        }
     }
     let donor = make_metadata_donor(src)?;
-    let blocks = read_flac_blocks(&donor);
-    let _ = std::fs::remove_file(&donor);
-    blocks
+    let _guard = TempFileGuard(donor.clone());
+    read_flac_blocks(&donor)
+}
+
+/// RIFF INFO 四字键 → Vorbis comment 键名（riff_info_key 的反向）。
+fn riff_info_reverse_key(id: &[u8]) -> Option<&'static str> {
+    match id {
+        b"INAM" => Some("TITLE"),
+        b"IART" => Some("ARTIST"),
+        b"IPRD" => Some("ALBUM"),
+        b"IGNR" => Some("GENRE"),
+        b"ICRD" => Some("DATE"),
+        b"ITRK" => Some("TRACKNUMBER"),
+        b"ICMT" => Some("COMMENT"),
+        b"ICOP" => Some("COPYRIGHT"),
+        b"ISFT" => Some("ENCODER"),
+        _ => None,
+    }
+}
+
+/// 解 ID3 文本编码（0=Latin-1, 1=UTF-16+BOM, 2=UTF-16BE, 3=UTF-8）。
+fn decode_id3_text(enc: u8, bytes: &[u8]) -> String {
+    match enc {
+        0 => bytes
+            .iter()
+            .map(|&b| b as char)
+            .collect::<String>()
+            .trim_end_matches('\0')
+            .to_string(),
+        1 | 2 => {
+            let (big_endian, start) = if bytes.starts_with(&[0xFE, 0xFF]) {
+                (true, 2)
+            } else if bytes.starts_with(&[0xFF, 0xFE]) {
+                (false, 2)
+            } else {
+                (enc == 2, 0)
+            };
+            let units: Vec<u16> = bytes[start..]
+                .chunks_exact(2)
+                .map(|c| {
+                    if big_endian {
+                        u16::from_be_bytes([c[0], c[1]])
+                    } else {
+                        u16::from_le_bytes([c[0], c[1]])
+                    }
+                })
+                .collect();
+            String::from_utf16_lossy(&units)
+                .trim_end_matches('\0')
+                .to_string()
+        }
+        _ => String::from_utf8_lossy(bytes)
+            .trim_end_matches('\0')
+            .to_string(),
+    }
+}
+
+/// 解析 WAV `id3 ` 块里的 ID3v2.3/2.4 帧，转成 Vorbis 风格 comment 字符串。
+fn parse_id3_comments(tag: &[u8]) -> Vec<String> {
+    let mut out = Vec::new();
+    if tag.len() < 10 || &tag[0..3] != b"ID3" {
+        return out;
+    }
+    let ver = tag[3];
+    let syncsafe = |b: &[u8]| -> usize {
+        ((b[0] as usize & 0x7F) << 21)
+            | ((b[1] as usize & 0x7F) << 14)
+            | ((b[2] as usize & 0x7F) << 7)
+            | (b[3] as usize & 0x7F)
+    };
+    let size = syncsafe(&tag[6..10]);
+    let end = 10usize.saturating_add(size).min(tag.len());
+    let mut p = 10usize;
+    while p + 10 <= end {
+        let id = &tag[p..p + 4];
+        if id[0] == 0 {
+            break; // padding
+        }
+        if !id.iter().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()) {
+            break;
+        }
+        let len = if ver >= 4 {
+            syncsafe(&tag[p + 4..p + 8])
+        } else {
+            u32::from_be_bytes([tag[p + 4], tag[p + 5], tag[p + 6], tag[p + 7]]) as usize
+        };
+        if len == 0 || p + 10 + len > end {
+            break;
+        }
+        let body = &tag[p + 10..p + 10 + len];
+        if id == b"USLT" && body.len() >= 4 {
+            let enc = body[0];
+            let lang = String::from_utf8_lossy(&body[1..4]).to_ascii_lowercase();
+            let rest = &body[4..];
+            let desc_end = if enc == 1 || enc == 2 {
+                rest.windows(2)
+                    .position(|w| w[0] == 0 && w[1] == 0)
+                    .map(|i| i + 2)
+                    .unwrap_or(rest.len())
+            } else {
+                rest.iter()
+                    .position(|&b| b == 0)
+                    .map(|i| i + 1)
+                    .unwrap_or(rest.len())
+            };
+            let text = decode_id3_text(enc, &rest[desc_end.min(rest.len())..]);
+            if !text.is_empty() {
+                let lang_s = lang.trim();
+                let lang_s = if lang_s.is_empty() { "eng" } else { lang_s };
+                out.push(format!("LYRICS-{}={}", lang_s, text));
+            }
+        } else {
+            let key = match id {
+                b"TCOM" => Some("COMPOSER"),
+                b"TEXT" => Some("LYRICIST"),
+                b"TPE2" => Some("ALBUMARTIST"),
+                b"TIT2" => Some("TITLE"),
+                b"TPE1" => Some("ARTIST"),
+                b"TALB" => Some("ALBUM"),
+                b"TCON" => Some("GENRE"),
+                b"TRCK" => Some("TRACKNUMBER"),
+                _ => None,
+            };
+            if let Some(key) = key {
+                if let Some((&enc, rest)) = body.split_first() {
+                    let text = decode_id3_text(enc, rest);
+                    if !text.is_empty() {
+                        out.push(format!("{key}={text}"));
+                    }
+                }
+            }
+        }
+        p += 10 + len;
+    }
+    out
+}
+
+/// 本地解析 WAV 里的 RIFF `LIST/INFO` 与 `id3 ` 块（与 inject_into_wav 对称）。
+fn read_wav_blocks(path: &Path) -> Result<Vec<Block>> {
+    use std::io::{Seek, SeekFrom};
+    let mut f = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let file_len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let mut head = [0u8; 12];
+    f.read_exact(&mut head).context("reading WAV/RF64 header")?;
+    if &head[0..4] != b"RIFF" || &head[8..12] != b"WAVE" {
+        bail!("{} is not a RIFF/WAVE file", path.display());
+    }
+    let mut comments: Vec<String> = Vec::new();
+    let mut p = 12u64;
+    while p.saturating_add(8) <= file_len {
+        f.seek(SeekFrom::Start(p)).context("seeking WAV chunk")?;
+        let mut h = [0u8; 8];
+        if f.read_exact(&mut h).is_err() {
+            break;
+        }
+        let sz = u32::from_le_bytes([h[4], h[5], h[6], h[7]]) as u64;
+        let body_start = p + 8;
+        let body_len = sz.min(file_len.saturating_sub(body_start)) as usize;
+        let id = &h[0..4];
+        if id == b"LIST" && sz <= 16 * 1024 * 1024 {
+            let mut body = vec![0u8; body_len];
+            f.read_exact(&mut body).context("reading WAV LIST chunk")?;
+            if body.len() >= 4 && &body[0..4] == b"INFO" {
+                let mut q = 4usize;
+                while q + 8 <= body.len() {
+                    let sid = &body[q..q + 4];
+                    let slen =
+                        u32::from_le_bytes([body[q + 4], body[q + 5], body[q + 6], body[q + 7]])
+                            as usize;
+                    let sstart = q + 8;
+                    let send = sstart.saturating_add(slen).min(body.len());
+                    if let Some(key) = riff_info_reverse_key(sid) {
+                        let val = String::from_utf8_lossy(&body[sstart..send])
+                            .trim_end_matches('\0')
+                            .trim()
+                            .to_string();
+                        if !val.is_empty() {
+                            comments.push(format!("{key}={val}"));
+                        }
+                    }
+                    let next = sstart.saturating_add(slen).saturating_add(slen & 1);
+                    if next <= q {
+                        break;
+                    }
+                    q = next;
+                }
+            }
+        } else if id.eq_ignore_ascii_case(b"id3 ") && sz <= 64 * 1024 * 1024 {
+            let mut body = vec![0u8; body_len];
+            f.read_exact(&mut body).context("reading WAV id3 chunk")?;
+            comments.extend(parse_id3_comments(&body));
+        }
+        p = body_start
+            .saturating_add(sz)
+            .saturating_add(sz & 1)
+            .max(p.saturating_add(8));
+    }
+    let mut out = Vec::new();
+    if !comments.is_empty() {
+        out.push((T_VORBIS_COMMENT, build_vorbis("wav", &comments)));
+    }
+    Ok(out)
 }
 
 // =====================================================================
@@ -389,20 +706,27 @@ fn is_lyric_key(base: &str) -> bool {
 ///
 /// 只剥 2~3 个字母的语言码，且基名必须是已知歌词类键，避免把 `ENCODED-BY`
 /// 这类正常键误伤成 `ENCODED`。
-fn tag_basename(key: &str) -> String {
+fn tag_base_and_lang(key: &str) -> (String, Option<String>) {
     let k = key.trim().to_ascii_uppercase();
     if let Some((head, tail)) = k.rsplit_once('-') {
         let looks_like_lang =
             (2..=3).contains(&tail.len()) && tail.chars().all(|c| c.is_ascii_alphabetic());
         if looks_like_lang && is_lyric_key(head) {
-            return head.to_string();
+            return (head.to_string(), Some(tail.to_ascii_lowercase()));
         }
     }
-    k
+    (k, None)
 }
 
+fn tag_basename(key: &str) -> String {
+    tag_base_and_lang(key).0
+}
+
+/// 一个要写进 ID3 的标签：(基名, 值, 语言后缀提示)。
+type Id3Pair = (String, String, Option<String>);
+
 /// 需要塞进 WAV 的 `id3 ` 块的标签（RIFF INFO 表达不了的）。
-fn id3_only_tags(comments: &[String]) -> Vec<(String, String)> {
+fn id3_only_tags(comments: &[String]) -> Vec<Id3Pair> {
     let mut out = Vec::new();
     for c in comments {
         let Some((k, v)) = c.split_once('=') else {
@@ -410,9 +734,11 @@ fn id3_only_tags(comments: &[String]) -> Vec<(String, String)> {
         };
         // 歌词/作词作曲这类 RIFF INFO 没有对应键的，全过继给 ID3。
         // 键名先归一化，否则 `lyrics-eng` 这种带语言后缀的会被漏掉。
-        let base = tag_basename(k);
-        if is_lyric_key(&base) {
-            out.push((base, v.to_string()));
+        let (base, lang) = tag_base_and_lang(k);
+        // ALBUMARTIST 在 RIFF INFO 没有专属键，也不能占用 IART（会顶掉 ARTIST）；
+        // 走 id3 的 TPE2 保留下来。
+        if is_lyric_key(&base) || base == "ALBUMARTIST" {
+            out.push((base, v.to_string(), lang));
         }
     }
     out
@@ -447,29 +773,89 @@ fn id3_text_frame(id: &[u8; 4], text: &str) -> Vec<u8> {
 /// SYLT 需要（encoding, lang, timestamp format, content type, descriptor,
 /// 若干 {text, 时间戳} 条目）结构，不能直接塞纯文本，形如 text frame 的
 /// SYLT 是畸形帧——暂时不写 SYLT（歌词仍走 USLT）。
-fn build_id3(pairs: &[(String, String)]) -> Vec<u8> {
+fn uslt_lang(hint: Option<&str>) -> [u8; 3] {
+    // ISO-639-2 三字母码。源码里常见两字母码（zh/ja/en…）先归一化为 3 字母；
+    // 未知/缺失回退 eng（保持旧行为）。
+    const FALLBACK: [u8; 3] = *b"eng";
+    let Some(h) = hint else {
+        return FALLBACK;
+    };
+    let h = h.trim().to_ascii_lowercase();
+    let mapped = match h.as_str() {
+        "zh" | "zho" | "chi" => "zho",
+        "ja" | "jpn" => "jpn",
+        "ko" | "kor" => "kor",
+        "en" | "eng" => "eng",
+        "fr" | "fra" | "fre" => "fra",
+        "de" | "deu" | "ger" => "deu",
+        "es" | "spa" => "spa",
+        "ru" | "rus" => "rus",
+        "it" | "ita" => "ita",
+        "pt" | "por" => "por",
+        "nl" | "nld" | "dut" => "nld",
+        "pl" | "pol" => "pol",
+        "sv" | "swe" => "swe",
+        "fi" | "fin" => "fin",
+        "cs" | "ces" | "cze" => "ces",
+        "tr" | "tur" => "tur",
+        "uk" | "ukr" => "ukr",
+        "vi" | "vie" => "vie",
+        "th" | "tha" => "tha",
+        _ => "",
+    };
+    if !mapped.is_empty() {
+        let b = mapped.as_bytes();
+        return [b[0], b[1], b[2]];
+    }
+    let b = h.as_bytes();
+    if b.len() == 3 && b.iter().all(|c| c.is_ascii_alphabetic()) {
+        [b[0], b[1], b[2]]
+    } else {
+        FALLBACK
+    }
+}
+
+fn build_id3(pairs: &[Id3Pair]) -> Vec<u8> {
     let mut frames = Vec::new();
-    for (k, v) in pairs {
-        let id: Option<[u8; 4]> = match k.as_str() {
-            "LYRICS" | "UNSYNCEDLYRICS" | "UNSYNCED_LYRICS" => Some(*b"USLT"),
-            // LYRICIST 不再也映射 TCOM：和 COMPOSER 撞帧，先到先得会让作词人顶掉作曲者。
-            "COMPOSER" => Some(*b"TCOM"),
-            _ => None,
+    // 同一 (帧 ID, 语言) 只保留第一条：多个 LYRIC 键/多语言后缀并存时旧实现
+    // 会写多条 USLT，ffmpeg 读回只取第一条，后面的静默丢；不同语言各留一条。
+    let mut seen: Vec<([u8; 4], [u8; 3])> = Vec::new();
+    for (k, v, lang_hint) in pairs {
+        let (id, is_uslt): ([u8; 4], bool) = match k.as_str() {
+            // is_lyric_key 认的全部歌词键都要产出帧：旧实现漏了
+            // UNSYNCED LYRICS（带空格）与 SYNCED*，整段歌词静默消失。
+            // SYNCED* 的带时间戳文本按普通 USLT 降级写入（不丢弃；SYLT 需要
+            // (lang,timestamp format,content type,descriptor,entries) 结构，暂时不写）。
+            "LYRICS" | "UNSYNCEDLYRICS" | "UNSYNCED_LYRICS" | "UNSYNCED LYRICS"
+            | "SYNCEDLYRICS" | "SYNCED_LYRICS" => (*b"USLT", true),
+            // LYRICIST 不映射 TCOM（那会顶掉 COMPOSER）；ID3v2.4 的 TEXT 是
+            // “Lyricist/text writer”，两者可各写一帧共存。
+            "COMPOSER" => (*b"TCOM", false),
+            "LYRICIST" => (*b"TEXT", false),
+            "ALBUMARTIST" => (*b"TPE2", false),
+            _ => continue,
         };
-        if let Some(id) = id {
-            if id == *b"USLT" {
-                // USLT: encoding(1) + lang(3) + descriptor(NUL) + text
-                let mut body = vec![0x03u8];
-                body.extend_from_slice(b"eng");
-                body.push(0);
-                body.extend_from_slice(v.as_bytes());
-                frames.extend_from_slice(&id);
-                frames.extend_from_slice(&id3_syncsafe(body.len()));
-                frames.extend_from_slice(&[0, 0]);
-                frames.extend_from_slice(&body);
-            } else {
-                frames.extend_from_slice(&id3_text_frame(&id, v));
-            }
+        let lang = if is_uslt {
+            uslt_lang(lang_hint.as_deref())
+        } else {
+            [0u8; 3]
+        };
+        if seen.iter().any(|(sid, slang)| *sid == id && *slang == lang) {
+            continue;
+        }
+        seen.push((id, lang));
+        if is_uslt {
+            // USLT: encoding(1) + lang(3) + descriptor(NUL) + text
+            let mut body = vec![0x03u8];
+            body.extend_from_slice(&lang);
+            body.push(0);
+            body.extend_from_slice(v.as_bytes());
+            frames.extend_from_slice(&id);
+            frames.extend_from_slice(&id3_syncsafe(body.len()));
+            frames.extend_from_slice(&[0, 0]);
+            frames.extend_from_slice(&body);
+        } else {
+            frames.extend_from_slice(&id3_text_frame(&id, v));
         }
     }
     if frames.is_empty() {
@@ -505,7 +891,14 @@ fn riff_chunk(id: &[u8; 4], body: &[u8]) -> Vec<u8> {
 /// 封面不通往 WAV：wav muxer 完全不支持视频流，硬塞会让 ffmpeg 写出 0 字节
 /// 文件。所以这里只搬标签。
 pub fn inject_into_wav(path: &Path, source: Option<&Path>) -> Result<()> {
-    let Some(src) = source else { return Ok(()) };
+    let extra = build_wav_extra(source);
+    inject_wav_extra(path, &extra)
+}
+
+/// 读取 source 的标签并构建 WAV 追加块（LIST/INFO + id3）。读不到时打 warning
+/// 并返回空块（保持旧行为：音频已写好，不因标签让整次转换失败）。
+pub fn build_wav_extra(source: Option<&Path>) -> Vec<u8> {
+    let Some(src) = source else { return Vec::new() };
     let blocks = match load_source_blocks(src) {
         Ok(b) => b,
         Err(e) => {
@@ -513,12 +906,16 @@ pub fn inject_into_wav(path: &Path, source: Option<&Path>) -> Result<()> {
                 "warning: 读不到 {} 的元数据（{e}），输出将不含原标签",
                 src.display()
             );
-            return Ok(());
+            return Vec::new();
         }
     };
     let comments = tags_from_blocks(&blocks);
+    build_wav_extra_from_comments(&comments)
+}
+
+fn build_wav_extra_from_comments(comments: &[String]) -> Vec<u8> {
     if comments.is_empty() {
-        return Ok(());
+        return Vec::new();
     }
 
     // LIST/INFO 主体
@@ -533,7 +930,8 @@ pub fn inject_into_wav(path: &Path, source: Option<&Path>) -> Result<()> {
             if v.is_empty() {
                 continue;
             }
-            // ARTIST 与 ALBUMARTIST 都映射到 IART：同一个键只写一次，避免重复 IART
+            // 同一个 RIFF INFO 键只写一次（多来源重复 ARTIST 等只保留第一条）；
+            // ALBUMARTIST 已不映射 IART（改走 id3 的 TPE2），不会顶掉 ARTIST。
             if seen_info_keys.contains(&key) {
                 continue;
             }
@@ -558,10 +956,75 @@ pub fn inject_into_wav(path: &Path, source: Option<&Path>) -> Result<()> {
         }
     }
 
-    if extra.is_empty() {
+    extra
+}
+
+/// 扫描 RIFF chunk，返回 (data chunk 结尾偏移, data 长度是否为奇数)。
+fn find_wav_data(f: &mut File, file_len: u64) -> Option<(u64, bool)> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut magic = [0u8; 4];
+    f.seek(SeekFrom::Start(0)).ok()?;
+    f.read_exact(&mut magic).ok()?;
+    if &magic != b"RIFF" {
+        return None;
+    }
+    let mut p: u64 = 12;
+    while p.saturating_add(8) <= file_len {
+        f.seek(SeekFrom::Start(p)).ok()?;
+        let mut hdr = [0u8; 8];
+        f.read_exact(&mut hdr).ok()?;
+        let sz = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as u64;
+        if &hdr[0..4] == b"data" {
+            return Some((p.saturating_add(8).saturating_add(sz), sz % 2 == 1));
+        }
+        let next = p
+            .saturating_add(8)
+            .saturating_add(sz)
+            .saturating_add(sz & 1);
+        if next <= p {
+            break;
+        }
+        p = next;
+    }
+    None
+}
+
+/// 只给奇数长度的 data chunk 补 RIFF 的 pad 字节，并更新 RIFF 长度。
+/// 已经补过（file_len == data_end + 1）或 data 不是末尾时不动作。
+pub fn pad_wav_data_chunk(path: &Path) -> Result<()> {
+    use std::io::{Seek, SeekFrom, Write};
+    let mut f = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .with_context(|| format!("opening {} for padding", path.display()))?;
+    let file_len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let Some((data_end, odd)) = find_wav_data(&mut f, file_len) else {
+        return Ok(());
+    };
+    if !odd || file_len != data_end {
         return Ok(());
     }
+    let total = data_end.saturating_add(1);
+    if total - 8 > u32::MAX as u64 {
+        bail!("{}：data 块已到 RIFF 4 GiB 上限，无法补 pad", path.display());
+    }
+    f.seek(SeekFrom::Start(data_end))
+        .context("seeking to WAV data end")?;
+    f.write_all(&[0]).context("padding WAV data chunk")?;
+    f.seek(SeekFrom::Start(4))
+        .context("seeking to RIFF size field")?;
+    f.write_all(&((total - 8) as u32).to_le_bytes())
+        .context("updating RIFF size field")?;
+    f.flush().ok();
+    Ok(())
+}
 
+/// 往已经写好的 WAV 追加预构建好的标签块（LIST/INFO + id3）。数据块的奇数 pad
+/// 若尚未写（file_len == data_end）会先补上；RIFF 总长超 4 GiB 时在写之前 Err，
+/// 不写出长度越界的畸形文件（旧实现只打 warning 继续）。
+pub fn inject_wav_extra(path: &Path, extra: &[u8]) -> Result<()> {
+    use std::io::{Read, Seek, SeekFrom, Write};
     // 注意：不能用 append(true)。O_APPEND 下 seek 会被内核忽略，写完标签就再也
     // 回不到文件头去改 RIFF 的长度字段了。这里用读写方式打开，自己 seek 到末尾追加。
     let mut f = std::fs::OpenOptions::new()
@@ -569,58 +1032,49 @@ pub fn inject_into_wav(path: &Path, source: Option<&Path>) -> Result<()> {
         .write(true)
         .open(path)
         .with_context(|| format!("opening {} for appending tags", path.display()))?;
-    use std::io::{Read, Seek, SeekFrom, Write};
-
+    let file_len = f.metadata().map(|m| m.len()).unwrap_or(0);
     // 只有标准 RIFF/WAVE 的长度字段在偏移 4（RF64 / WAVE64 不是这个布局）。
     let mut magic = [0u8; 4];
     let is_riff = f.read_exact(&mut magic).is_ok() && &magic == b"RIFF";
-
     // data chunk 若为奇数长度，RIFF 规定要补一个字节；hound 不补，我们补上。
     // 只读 chunk 头（seek 跳过 body），绝不把整份 WAV 读进内存判断奇偶。
     let mut need_pad = false;
-    {
-        let file_len = f.metadata().map(|m| m.len()).unwrap_or(0);
-        let mut p: u64 = 12;
-        while p + 8 <= file_len {
-            if f.seek(SeekFrom::Start(p)).is_err() {
-                break;
-            }
-            let mut hdr = [0u8; 8];
-            if f.read_exact(&mut hdr).is_err() {
-                break;
-            }
-            let sz = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as u64;
-            if &hdr[0..4] == b"data" {
-                need_pad = sz % 2 == 1;
-                break;
-            }
-            p += 8 + sz + (sz & 1);
-        }
+    if let Some((data_end, odd)) = find_wav_data(&mut f, file_len) {
+        need_pad = odd && file_len == data_end;
     }
-
+    if extra.is_empty() && !need_pad {
+        return Ok(());
+    }
+    let total_after = file_len
+        .saturating_add(if need_pad { 1 } else { 0 })
+        .saturating_add(extra.len() as u64);
+    if is_riff && total_after > u32::MAX as u64 + 8 {
+        bail!(
+            "WAV 追加标签后总长 {} 字节，RIFF 长度字段（u32）表示不了；请改用 FLAC（--format flac）",
+            total_after
+        );
+    }
     f.seek(SeekFrom::End(0)).context("seeking to end of WAV")?;
     if need_pad {
         f.write_all(&[0]).context("padding WAV data chunk")?;
     }
-    f.write_all(&extra).context("appending WAV tags")?;
-
+    f.write_all(extra).context("appending WAV tags")?;
     // RIFF 头里的长度字段 = 文件总长 - 8。追加了标签却不改它，文件就是畸形的：
     // 按规范走的解析器（不一路扫到 EOF 的那种）会忽略追加在后面的标签，等于白写。
-    // hound 写完这个字段就不管了，只能我们自己补上。
     let total = f.stream_position().context("querying WAV length")?;
     if is_riff && total > 8 {
         let riff_size = total - 8;
-        if riff_size <= u32::MAX as u64 {
-            f.seek(SeekFrom::Start(4))
-                .context("seeking to RIFF size field")?;
-            f.write_all(&(riff_size as u32).to_le_bytes())
-                .context("updating RIFF size field")?;
-        } else {
-            eprintln!(
-                "warning: {} 超过 4 GiB，RIFF 头里的长度字段表示不了，未更新（该改用 RF64）",
-                path.display()
+        if riff_size > u32::MAX as u64 {
+            bail!(
+                "WAV 追加标签后 RIFF 长度 {} 超过 u32 上限（文件 {} 字节），拒绝写出畸形文件",
+                riff_size,
+                total
             );
         }
+        f.seek(SeekFrom::Start(4))
+            .context("seeking to RIFF size field")?;
+        f.write_all(&(riff_size as u32).to_le_bytes())
+            .context("updating RIFF size field")?;
     }
     f.flush().ok();
     Ok(())
@@ -638,7 +1092,7 @@ pub fn inject_into_wav(path: &Path, source: Option<&Path>) -> Result<()> {
 ///
 /// 两边都必须已存在才能判定；有一个不存在就返回 false（那就不可能是"同一个
 /// 已存在的文件"，后续 copy 也不会自毁）。
-fn same_file(a: &Path, b: &Path) -> bool {
+pub(crate) fn same_file(a: &Path, b: &Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -675,44 +1129,82 @@ pub fn copy_sidecar_lyrics(output: &Path, source: &Path) {
     }) else {
         return;
     };
-    for e in entries.flatten() {
-        let p = e.path();
-        let is_lrc = p
-            .extension()
-            .and_then(|x| x.to_str())
-            .map(|x| x.eq_ignore_ascii_case("lrc"))
-            .unwrap_or(false);
-        if !is_lrc {
-            continue;
+    // 先把所有候选收集齐：Linux 上同目录同时有 song.lrc 和 SONG.LRC 时，旧实现
+    // 两个都匹配、各 copy 一次到同一个 dest，后写的覆盖先写的（结果看 read_dir 顺序）。
+    let mut cands: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            let is_lrc = p
+                .extension()
+                .and_then(|x| x.to_str())
+                .map(|x| x.eq_ignore_ascii_case("lrc"))
+                .unwrap_or(false);
+            is_lrc
+                && p.file_stem()
+                    .and_then(|s| s.to_str())
+                    .map(|s| s.eq_ignore_ascii_case(src_stem))
+                    .unwrap_or(false)
+        })
+        .collect();
+    if cands.is_empty() {
+        return;
+    }
+    cands.sort();
+    // 选一个明确候选：字节级完全同名 > 全小写相等 > 字典序第一。
+    let lower_stem = src_stem.to_ascii_lowercase();
+    let pick = cands
+        .iter()
+        .find(|p| p.file_stem().and_then(|s| s.to_str()) == Some(src_stem))
+        .cloned()
+        .or_else(|| {
+            cands
+                .iter()
+                .find(|p| {
+                    p.file_stem()
+                        .and_then(|s| s.to_str())
+                        .map(|s| s.to_ascii_lowercase() == lower_stem)
+                        .unwrap_or(false)
+                })
+                .cloned()
+        })
+        .or_else(|| cands.first().cloned());
+    let Some(pick) = pick else {
+        return;
+    };
+    let Some(out_stem) = output.file_stem().and_then(|s| s.to_str()) else {
+        return;
+    };
+    let dest = match output.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d.join(format!("{out_stem}.lrc")),
+        _ => PathBuf::from(format!("{out_stem}.lrc")),
+    };
+    // 别把源和目标是同一个文件的情况漏掉。
+    //
+    // `std::fs::copy` 在 Linux 上不检查同文件：它用 O_TRUNC 打开目标再读源，
+    // 于是 copy(a, a) 把文件截成 0 字节，歌词直接没了。而 `dest == p` 这种
+    // PathBuf 比较是逐组件比的，`./song.lrc` 与 `song.lrc` 并不相等（源那边
+    // 走 read_dir('.') 会带上前导 "./"），所以相对路径调用时这层防护形同虚设。
+    if same_file(&pick, &dest) {
+        return; // 同名同地（比如原地覆盖），不用动
+    }
+    if dest.exists() {
+        // 目标已有歌词：内容相同就不用动；不同则保留用户自己的文件并提示，
+        // 不静默覆盖（旧实现无条件 copy，用户手改的侧车歌词会被抹掉）。
+        let same = matches!(
+            (std::fs::read(&pick), std::fs::read(&dest)),
+            (Ok(a), Ok(b)) if a == b
+        );
+        if !same {
+            eprintln!(
+                "warning: 输出侧车歌词 {} 已存在且与源歌词不同，保留原文件（未覆盖）",
+                dest.display()
+            );
         }
-        // 同名（含大小写宽松比较）才算这个音频的歌词。
-        let matched = p
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .map(|s| s.eq_ignore_ascii_case(src_stem))
-            .unwrap_or(false);
-        if !matched {
-            continue;
-        }
-        let Some(out_stem) = output.file_stem().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        let dest = match output.parent() {
-            Some(d) if !d.as_os_str().is_empty() => d.join(format!("{out_stem}.lrc")),
-            _ => PathBuf::from(format!("{out_stem}.lrc")),
-        };
-        // 别把源和目标是同一个文件的情况漏掉。
-        //
-        // `std::fs::copy` 在 Linux 上不检查同文件：它用 O_TRUNC 打开目标再读源，
-        // 于是 copy(a, a) 把文件截成 0 字节，歌词直接没了。而 `dest == p` 这种
-        // PathBuf 比较是逐组件比的，`./song.lrc` 与 `song.lrc` 并不相等（源那边
-        // 走 read_dir('.') 会带上前导 "./"），所以相对路径调用时这层防护形同虚设。
-        if same_file(&p, &dest) {
-            continue; // 同名同地（比如原地覆盖），不用动
-        }
-        if let Err(err) = std::fs::copy(&p, &dest) {
-            eprintln!("warning: 复制歌词 {} 失败（{err}）", p.display());
-        }
+        return;
+    }
+    if let Err(err) = std::fs::copy(&pick, &dest) {
+        eprintln!("warning: 复制歌词 {} 失败（{err}）", pick.display());
     }
 }
 
@@ -746,6 +1238,28 @@ mod tests {
         assert!(tags.iter().any(|c| c == "TITLE=Song"));
         assert!(tags.iter().any(|c| c == "LYRICS=la la"));
         assert!(tags.iter().any(|c| c.contains("CHANNEL_MASK")));
+        // 源里同 key 的旧掩码（0x0003）必须被 extra 的 0x003F 覆盖，不能两条并存。
+        let src_old = build_vorbis(
+            "ref",
+            &[
+                "WAVEFORMATEXTENSIBLE_CHANNEL_MASK=0x0003".to_string(),
+                "TITLE=Song".to_string(),
+            ],
+        );
+        let out = build_output_blocks(
+            &[(T_VORBIS_COMMENT, src_old)],
+            &["WAVEFORMATEXTENSIBLE_CHANNEL_MASK=0x003F".to_string()],
+        );
+        let vc = out.iter().find(|(t, _)| *t == T_VORBIS_COMMENT).unwrap();
+        let masks: Vec<String> = parse_vorbis(&vc.1)
+            .into_iter()
+            .filter(|c| c.starts_with("WAVEFORMATEXTENSIBLE_CHANNEL_MASK="))
+            .collect();
+        assert_eq!(
+            masks,
+            vec!["WAVEFORMATEXTENSIBLE_CHANNEL_MASK=0x003F".to_string()],
+            "旧掩码没被按 key 覆盖"
+        );
     }
 
     #[test]
@@ -789,7 +1303,7 @@ mod tests {
             ),
         )];
         let pairs = id3_only_tags(&tags_from_blocks(&blocks));
-        let keys: Vec<&str> = pairs.iter().map(|(k, _)| k.as_str()).collect();
+        let keys: Vec<&str> = pairs.iter().map(|(k, _, _)| k.as_str()).collect();
         assert!(keys.contains(&"LYRICS"), "lyrics-eng 没被认出来：{keys:?}");
         assert!(
             keys.contains(&"UNSYNCEDLYRICS"),
@@ -803,6 +1317,52 @@ mod tests {
         assert!(id3.windows(4).any(|w| w == b"USLT"));
         assert!(id3.windows(5).any(|w| w == b"hello"));
         assert!(id3.windows(4).any(|w| w == b"TCOM"));
+    }
+
+    #[test]
+    fn every_lyric_key_and_language_produces_id3_frames() {
+        let comments: Vec<String> = [
+            "UNSYNCED LYRICS=space key",
+            "SYNCEDLYRICS=[00:01]synced",
+            "SYNCED_LYRICS=[00:02]under",
+            "LYRICIST=Writer",
+            "ALBUMARTIST=Various",
+            "lyrics-zho=中文歌词",
+            "lyrics-eng=english",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let pairs = id3_only_tags(&comments);
+        // is_lyric_key 认的键 + ALBUMARTIST 都要进 pairs，不能再有静默丢弃。
+        let keys: Vec<&str> = pairs.iter().map(|(k, _, _)| k.as_str()).collect();
+        for k in ["UNSYNCED LYRICS", "SYNCEDLYRICS", "SYNCED_LYRICS", "LYRICIST", "ALBUMARTIST"] {
+            assert!(keys.contains(&k), "{k} 没进 id3 pairs：{keys:?}");
+        }
+        let id3 = build_id3(&pairs);
+        let uslt = id3.windows(4).filter(|w| *w == b"USLT").count();
+        assert!(
+            uslt >= 2,
+            "中文与英文歌词应各留一条 USLT（同语言去重后剩 2 条）：count={uslt}"
+        );
+        assert!(id3.windows(4).any(|w| w == b"TEXT"), "LYRICIST 应写 TEXT 帧");
+        assert!(id3.windows(4).any(|w| w == b"TPE2"), "ALBUMARTIST 应写 TPE2 帧");
+        // 语言后缀要进 USLT 的 lang 字段（帧布局：id4+size4+flags2+enc1+lang3）。
+        assert!(
+            id3.windows(14)
+                .any(|w| &w[0..4] == b"USLT" && w[10] == 0x03 && &w[11..14] == b"zho"),
+            "中文歌词的 USLT 语言码应为 zho"
+        );
+        // 自洽：写出的 ID3 能被本地解析器读回（zho 中文歌词 / 去重后同语言只一条）。
+        let back = parse_id3_comments(&id3);
+        assert!(
+            back.iter().any(|c| c == "LYRICS-zho=中文歌词"),
+            "中文歌词没写进 USLT：{back:?}"
+        );
+        let eng_count = back.iter().filter(|c| c.starts_with("LYRICS-eng=")).count();
+        assert_eq!(eng_count, 1, "同一语言只能留一条 USLT（去重失败）：{back:?}");
+        assert!(back.iter().any(|c| c == "LYRICIST=Writer"));
+        assert!(back.iter().any(|c| c == "ALBUMARTIST=Various"));
     }
 
     #[test]

@@ -75,6 +75,12 @@ impl Stems {
     pub fn validate(&self) -> Result<()> {
         let n = self.vocals.num_frames();
         let sr = self.sample_rate;
+        if n == 0 {
+            bail!("cannot route empty stems (0 frames)");
+        }
+        if sr == 0 {
+            bail!("stem sample rate is 0");
+        }
         for (name, s) in [
             ("vocals", &self.vocals),
             ("drums", &self.drums),

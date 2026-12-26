@@ -9,7 +9,8 @@ use crate::io::pcm::AudioBuffer;
 use crate::io::wav;
 use crate::upmix::{NormalizeMode, UpmixConfig, Upmixer};
 use anyhow::{bail, Context, Result};
-use clap::Parser;
+use clap::parser::ValueSource;
+use clap::{CommandFactory, FromArgMatches, Parser};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
@@ -30,6 +31,7 @@ pub struct Cli {
     pub batch: Option<PathBuf>,
 
     /// Output directory (default: next to each source file).
+    /// With --prepare-model: the directory to write the model files into.
     #[arg(long)]
     pub outdir: Option<PathBuf>,
 
@@ -53,15 +55,17 @@ pub struct Cli {
     #[arg(long)]
     pub prepare_model: bool,
 
-    /// Demucs model name (auto mode).
+    /// Demucs model name (auto mode, only used with --external-demucs;
+    /// the built-in engine is fixed to htdemucs_ort_v1).
     #[arg(long, default_value = "htdemucs")]
     pub model: String,
 
-    /// Parallel jobs for demucs (auto mode). Default: all cores.
+    /// Parallel jobs for demucs (auto mode, only used with --external-demucs). Default: all cores.
     #[arg(long)]
     pub jobs: Option<usize>,
 
-    /// Cache directory for separated stems (auto mode); reused on re-runs.
+    /// Cache directory for separated stems (auto mode); reused on re-runs
+    /// (works for both the built-in engine and --external-demucs).
     #[arg(long)]
     pub stem_cache: Option<PathBuf>,
 
@@ -70,13 +74,13 @@ pub struct Cli {
     pub win_size: usize,
     #[arg(long, default_value_t = -3.0, allow_negative_numbers = true)]
     pub lfe_gain_db: f64,
-    #[arg(long, default_value_t = 150.0)]
+    #[arg(long, default_value_t = 150.0, allow_negative_numbers = true)]
     pub lfe_high_hz: f64,
     #[arg(long, default_value_t = -3.0, allow_negative_numbers = true)]
     pub surround_gain_db: f64,
-    #[arg(long, default_value_t = 12.0)]
+    #[arg(long, default_value_t = 12.0, allow_negative_numbers = true)]
     pub surround_delay_ms: f64,
-    #[arg(long, default_value_t = 200.0)]
+    #[arg(long, default_value_t = 200.0, allow_negative_numbers = true)]
     pub surround_low_hz: f64,
     #[arg(long, default_value_t = 2.0, allow_negative_numbers = true)]
     pub vocal_boost_db: f64,
@@ -88,25 +92,27 @@ pub struct Cli {
 
     // ---- auto-mode routing ----
     /// auto 模式：人声居中量（0 = 不推中置；默认 1.0）。
-    #[arg(long, default_value_t = 1.0)]
+    #[arg(long, default_value_t = 1.0, allow_negative_numbers = true)]
     pub vocal_center: f64,
     /// auto 模式：人声宽度（默认 0.30）。
-    #[arg(long, default_value_t = 0.30)]
+    #[arg(long, default_value_t = 0.30, allow_negative_numbers = true)]
     pub vocal_width: f64,
     /// auto 模式：鼓组居中量（默认 0.15）。
-    #[arg(long, default_value_t = 0.15)]
+    #[arg(long, default_value_t = 0.15, allow_negative_numbers = true)]
     pub drum_center: f64,
     /// auto 模式：other 轨环绕量（默认 0.60）。
-    #[arg(long, default_value_t = 0.60)]
+    #[arg(long, default_value_t = 0.60, allow_negative_numbers = true)]
     pub other_surround: f64,
     /// auto 模式：LFE 增益 dB（默认 -3）。
     #[arg(long, default_value_t = -3.0, allow_negative_numbers = true)]
     pub auto_lfe_gain_db: f64,
     /// auto 模式：LFE 分频 Hz（默认 150）。
-    #[arg(long, default_value_t = 150.0)]
+    #[arg(long, default_value_t = 150.0, allow_negative_numbers = true)]
     pub auto_lfe_hz: f64,
 
     /// 给 GUI 用的结构化进度：stderr 每行 `@@upmix {"stage":"…","progress":0.42}`。
+    /// --batch 时 stage 带 `[i/N]` 前缀，progress 是整批的总体进度；耗时不确定的
+    /// 分离阶段只发 stage、不带 progress 字段。
     #[arg(long)]
     pub progress: bool,
 
@@ -122,16 +128,19 @@ pub struct Cli {
     #[arg(long)]
     pub skip_existing: bool,
 
-    /// 推理后端：auto | cpu | cuda | directml | coreml。
+    /// 推理后端：auto | cpu | cuda | directml | coreml（仅 --mode auto 生效；
+    /// fast 模式走 STFT，不使用推理引擎，这一项被忽略）。
     /// auto 交给程序自己探测（失败会退回 CPU，最稳）；其余为强制指定，
     /// 当前构建不支持或本机没有对应硬件时会直接报错并说明原因。
     #[arg(long, default_value = "auto")]
     pub backend: String,
 
-    /// CUDA 用第几块显卡（从 0 开始，仅 --backend cuda 时有意义）。
+    /// CUDA 用第几块显卡（从 0 开始；仅 --mode auto 下 --backend cuda 或
+    /// auto 后端探 CUDA 时有意义）。
     #[arg(long)]
     pub gpu_device: Option<u32>,
 
+    /// 静默：隐藏进度、逐文件行与报告；错误与批量汇总仍输出。
     #[arg(short, long)]
     pub quiet: bool,
 }
@@ -151,19 +160,12 @@ fn write_any(path: &Path, buf: &AudioBuffer, source: Option<&Path>) -> Result<()
 }
 
 pub fn run() -> Result<()> {
-    let cli = Cli::parse();
-
-    // 打包用：把内置分离的模型先下到本地缓存就退出（CI 用它把模型收进发行包）。
-    if cli.prepare_model {
-        let out = cli
-            .outdir
-            .clone()
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("models"));
-        crate::builtin_sep::prepare_model(&out)?;
-        eprintln!("[model] 已写入 {}", out.display());
-        return Ok(());
-    }
+    // 用 ArgMatches 而不是 Cli::parse()，是为了知道 --format 是用户显式给的还是
+    // 默认值：只有显式冲突（--format flac + -o x.wav）才报错；只给 -o x.wav 而
+    // --format 仍是默认 flac 时，格式按扩展名走（正常用法，不能误伤）。
+    let matches = Cli::command().get_matches();
+    let cli = Cli::from_arg_matches(&matches).expect("clap 已成功解析参数");
+    let format_explicit = matches.value_source("format") == Some(ValueSource::CommandLine);
 
     let normalize = match cli.normalize.as_str() {
         "peak" => NormalizeMode::Peak,
@@ -225,16 +227,143 @@ pub fn run() -> Result<()> {
             bail!("{name} 需在 {lo}..={hi} 之间（当前 {v}）");
         }
     }
+    // 输出路径/格式提前校验：别等整段 STFT 跑完才在写盘时喊 unsupported output
+    // format，也别把 --format 与 -o 扩展名的冲突静默按 -o 处理。
+    if let Some(out) = &cli.output {
+        let ext = ext_of(out);
+        match ext.as_str() {
+            "flac" | "wav" | "wave" => {}
+            "" => bail!("--output 没有扩展名：{}（要 .flac 或 .wav）", out.display()),
+            other => bail!("--output 的扩展名 '.{other}' 不支持（要 .flac 或 .wav）"),
+        }
+        if format_explicit {
+            let ext_fmt = if ext == "wave" { "wav" } else { ext.as_str() };
+            if ext_fmt != cli.format.as_str() {
+                bail!(
+                    "--format {} 与 --output 的扩展名 .{} 冲突；去掉 --format（输出格式跟随扩展名）或改输出文件名",
+                    cli.format,
+                    ext
+                );
+            }
+        }
+    }
+
+    // 跨模式参数提示：只在值偏离默认值时提示（默认参数不刷 warning）。
+    let note = |m: &str| {
+        if !cli.quiet {
+            eprintln!("warning: {m}");
+        }
+    };
+    if !cli.prepare_model {
+        let eps = 1e-12;
+        if cli.mode == "auto" {
+            if (cli.lfe_gain_db + 3.0).abs() > eps {
+                note("--lfe-gain-db 只在 fast 模式生效；auto 模式请用 --auto-lfe-gain-db");
+            }
+            if (cli.lfe_high_hz - 150.0).abs() > eps {
+                note("--lfe-high-hz 只在 fast 模式生效");
+            }
+            if (cli.surround_gain_db + 3.0).abs() > eps {
+                note("--surround-gain-db 只在 fast 模式生效");
+            }
+            if (cli.surround_delay_ms - 12.0).abs() > eps {
+                note("--surround-delay-ms 只在 fast 模式生效");
+            }
+            if (cli.surround_low_hz - 200.0).abs() > eps {
+                note("--surround-low-hz 只在 fast 模式生效");
+            }
+            if (cli.vocal_boost_db - 2.0).abs() > eps {
+                note("--vocal-boost-db 只在 fast 模式生效");
+            }
+            if cli.no_decorrelate {
+                note("--no-decorrelate 只在 fast 模式生效");
+            }
+            if cli.win_size != 4096 {
+                note("--win-size 只在 fast 模式生效");
+            }
+            if normalize != NormalizeMode::Peak {
+                note("--normalize 只在 fast 模式生效（auto 输出最后统一按峰值归一）");
+            }
+            if !cli.external_demucs {
+                if cli.model != "htdemucs" {
+                    note("--model 只对 --external-demucs 生效；内置引擎固定 htdemucs_ort_v1");
+                }
+                if cli.jobs.is_some() {
+                    note("--jobs 只对 --external-demucs 生效；内置引擎忽略");
+                }
+                if cli.demucs != "demucs" {
+                    note("--demucs 只对 --external-demucs 生效");
+                }
+            }
+        } else {
+            if (cli.vocal_center - 1.0).abs() > eps {
+                note("--vocal-center 只在 --mode auto 生效");
+            }
+            if (cli.vocal_width - 0.30).abs() > eps {
+                note("--vocal-width 只在 --mode auto 生效");
+            }
+            if (cli.drum_center - 0.15).abs() > eps {
+                note("--drum-center 只在 --mode auto 生效");
+            }
+            if (cli.other_surround - 0.60).abs() > eps {
+                note("--other-surround 只在 --mode auto 生效");
+            }
+            if (cli.auto_lfe_gain_db + 3.0).abs() > eps {
+                note("--auto-lfe-gain-db 只在 --mode auto 生效；fast 模式用 --lfe-gain-db");
+            }
+            if (cli.auto_lfe_hz - 150.0).abs() > eps {
+                note("--auto-lfe-hz 只在 --mode auto 生效；fast 模式用 --lfe-high-hz");
+            }
+            if cli.keep_stems {
+                note("--keep-stems 只在 --mode auto 生效");
+            }
+            if cli.stem_cache.is_some() {
+                note("--stem-cache 只在 --mode auto 生效");
+            }
+            if cli.external_demucs {
+                note("--external-demucs 只在 --mode auto 生效");
+            }
+        }
+        if cli.skip_existing && cli.batch.is_none() {
+            note("--skip-existing 只在 --batch 模式生效");
+        }
+    }
+
     // 后端选择：只接受已知 id，并且要求当前构建/本机真的可行——否则宁可现在
     // 报错，也不要等到推理中途吃一个 "Failed to activate forced execution
-    // provider"。
+    // provider"。fast 模式走 STFT、不用推理引擎，不校验也不生效（以前 fast
+    // 传 --backend cuda 会被拦下，--gpu-device 又被静默忽略）。
     match crate::backend::Backend::from_id(&cli.backend) {
-        Some(b) => crate::backend::set_backend(b, cli.gpu_device)
-            .map_err(|e| anyhow::anyhow!("--backend {} 不可用：{e}", cli.backend))?,
         None => bail!(
             "unknown --backend '{}' (auto|cpu|cuda|directml|coreml)",
             cli.backend
         ),
+        Some(b) => {
+            if cli.mode == "auto" {
+                crate::backend::set_backend(b, cli.gpu_device)
+                    .map_err(|e| anyhow::anyhow!("--backend {} 不可用：{e}", cli.backend))?;
+            } else {
+                if b != crate::backend::Backend::Auto {
+                    note("--backend 只在 --mode auto 生效（fast 模式不走推理引擎）");
+                }
+                if cli.gpu_device.is_some() {
+                    note("--gpu-device 只在 --mode auto 生效（fast 模式不走推理引擎）");
+                }
+            }
+        }
+    }
+
+    // 打包用：把内置分离的模型先下到本地缓存就退出（CI 用它把模型收进发行包）。
+    // 放在全部参数/后端校验之后：旧实现把它放最前面，--mode bogus / --win-size
+    // 1000 之类全被绕过直接开始下模型。
+    if cli.prepare_model {
+        let out = cli
+            .outdir
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("models"));
+        crate::builtin_sep::prepare_model(&out)?;
+        eprintln!("[model] 已写入 {}", out.display());
+        return Ok(());
     }
 
     let t0 = Instant::now();
@@ -261,8 +390,8 @@ pub fn run() -> Result<()> {
 fn default_output(input: &Path, outdir: Option<&Path>, format: &str) -> PathBuf {
     let stem = input
         .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("output");
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "output".to_string());
     let name = format!("{stem}_5.1.{format}");
     match outdir {
         Some(d) => d.join(name),
@@ -278,28 +407,43 @@ fn unique_output(
     mut out: PathBuf,
     input: &Path,
     format: &str,
-    used: &mut std::collections::HashSet<PathBuf>,
+    used: &mut std::collections::HashSet<String>,
 ) -> PathBuf {
-    if used.contains(&out) {
+    if used.contains(&path_key(&out)) {
         let dir = out
             .parent()
             .map(Path::to_path_buf)
             .unwrap_or_else(|| PathBuf::from("."));
         let stem = input
             .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("output");
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "output".to_string());
         let mut n = 2u32;
         loop {
             out = dir.join(format!("{stem} ({n})_5.1.{format}"));
-            if !used.contains(&out) {
+            if !used.contains(&path_key(&out)) {
                 break;
             }
             n += 1;
         }
     }
-    used.insert(out.clone());
+    used.insert(path_key(&out));
     out
+}
+
+/// 输出路径去重用的 key：Windows/macOS 的大小写不敏感文件系统上
+/// `Song_5.1.flac` 与 `song_5.1.flac` 是同一条路径，必须视为冲突（旧实现按
+/// 字节比较，第二首会覆盖第一首）。其它系统按原样字符串比较。
+fn path_key(p: &Path) -> String {
+    let s = p.to_string_lossy().into_owned();
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        s.to_lowercase()
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        s
+    }
 }
 
 /// 两个路径是否指向同一个文件（存在就 canonicalize；输出还不存在就 canonicalize 父目录拼文件名）。
@@ -346,8 +490,16 @@ fn run_batch(cli: &Cli, normalize: NormalizeMode, dir: &Path, t0: Instant) -> Re
             continue;
         }
         // skip our own outputs
-        let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+        let stem = p
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
         if stem.ends_with("_5.1") {
+            // 可能是上混产物，也可能是用户自己的 demo_5.1.flac（无法区分，保守跳过）。
+            // 至少说一声，别像以前那样一行日志都没有、静默漏歌。
+            if !cli.quiet {
+                eprintln!("skip (name ends with _5.1): {}", p.display());
+            }
             continue;
         }
         files.push(p);
@@ -359,7 +511,9 @@ fn run_batch(cli: &Cli, normalize: NormalizeMode, dir: &Path, t0: Instant) -> Re
             dir.display()
         );
     }
-    eprintln!("batch: {} file(s) in {}", files.len(), dir.display());
+    if !cli.quiet {
+        eprintln!("batch: {} file(s) in {}", files.len(), dir.display());
+    }
 
     let mut ok = 0usize;
     let mut failed = 0usize;
@@ -374,30 +528,39 @@ fn run_batch(cli: &Cli, normalize: NormalizeMode, dir: &Path, t0: Instant) -> Re
         })
         .collect();
     // 本批已经定下的输出路径（去重 + 防止 skip-existing 被后续同名文件覆盖）。
-    let mut used: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    let mut used: std::collections::HashSet<String> = std::collections::HashSet::new();
     for (i, input) in files.iter().enumerate() {
         let base = default_output(input, cli.outdir.as_deref(), &cli.format);
         if pre_existing[i] {
             // 记进 used：后面的 song.wav 即使要走 (2) 也不能回头覆盖这个已存在的 base。
-            used.insert(base.clone());
-            eprintln!(
-                "[{}/{}] skip (exists): {}",
-                i + 1,
-                files.len(),
-                base.display()
-            );
+            used.insert(path_key(&base));
+            if !cli.quiet {
+                eprintln!(
+                    "[{}/{}] skip (exists): {}",
+                    i + 1,
+                    files.len(),
+                    base.display()
+                );
+            }
             continue;
         }
         let out = unique_output(base, input, &cli.format, &mut used);
-        eprintln!("[{}/{}] {}", i + 1, files.len(), input.display());
+        if !cli.quiet {
+            eprintln!("[{}/{}] {}", i + 1, files.len(), input.display());
+        }
+        // 让 --progress 的 stage 带上 [i/N] 前缀、progress 映射成整批总体进度。
+        BATCH_POS.with(|c| c.set(Some((i + 1, files.len()))));
         match process_one(cli, normalize, input, &out, false, Instant::now()) {
             Ok(()) => ok += 1,
             Err(e) => {
                 failed += 1;
-                eprintln!("  ! failed: {e}");
+                // 失败行始终输出（即使 --quiet），并带上输入名：quiet 下没有 [i/N] 行。
+                eprintln!("  ! failed: {}: {e}", input.display());
             }
         }
     }
+    BATCH_POS.with(|c| c.set(None));
+    // 汇总始终输出（脚本/CI 靠这行拿计数；--quiet 只压掉逐文件行与报告）。
     eprintln!(
         "batch done: {ok} ok, {failed} failed, {:.1} s total",
         t0.elapsed().as_secs_f64()
@@ -422,27 +585,51 @@ fn json_escape(s: &str) -> String {
     out
 }
 
-/// `--progress`：给 GUI 的结构化进度行。批处理时只发阶段文字（不冒充总进度）。
+thread_local! {
+    /// 当前批处理位置 (i+1, N)；非批处理为 None。emit_progress 用它把每个文件的
+    /// 0..1 进度映射成整批总体进度，并给 stage 加 [i/N] 前缀（旧实现批处理时
+    /// 强制 progress=None，GUI 只能一直显示不确定态）。
+    static BATCH_POS: std::cell::Cell<Option<(usize, usize)>> =
+        std::cell::Cell::new(None);
+}
+
+/// `--progress`：给 GUI 的结构化进度行。批处理时 stage 带 `[i/N]` 前缀、
+/// progress 是整批总体进度；分离等耗时不确定阶段只发 stage（不带 progress）。
 fn emit_progress(cli: &Cli, stage: &str, progress: Option<f64>) {
     if !cli.progress {
         return;
     }
-    let p = if cli.batch.is_some() { None } else { progress };
+    let pos = BATCH_POS.with(|c| c.get());
+    let (stage_text, p) = match pos {
+        Some((idx, total)) if total > 0 => {
+            let full = format!("[{idx}/{total}] {stage}");
+            let p = progress.map(|f| ((idx - 1) as f64 + f.clamp(0.0, 1.0)) / total as f64);
+            (full, p)
+        }
+        _ => (stage.to_string(), progress),
+    };
     match p {
         Some(p) => eprintln!(
             "@@upmix {{\"stage\":\"{}\",\"progress\":{:.4}}}",
-            json_escape(stage),
+            json_escape(&stage_text),
             p.clamp(0.0, 1.0)
         ),
-        None => eprintln!("@@upmix {{\"stage\":\"{}\"}}", json_escape(stage)),
+        None => eprintln!("@@upmix {{\"stage\":\"{}\"}}", json_escape(&stage_text)),
     }
 }
 
 fn probe_bits(path: &Path) -> Option<u32> {
     match ext_of(path).as_str() {
-        "wav" | "wave" => hound::WavReader::open(path)
-            .ok()
-            .map(|r| r.spec().bits_per_sample as u32),
+        "wav" | "wave" => hound::WavReader::open(path).ok().map(|r| {
+            let s = r.spec();
+            // wav::read 把 8-bit 整数读入后升为 16-bit 容器；hint 要跟实际解码
+            // 位深一致，否则外挂 demucs 的 stems 会被标成 8-bit 导致写 WAV 失败。
+            if s.sample_format == hound::SampleFormat::Int && s.bits_per_sample == 8 {
+                16
+            } else {
+                s.bits_per_sample as u32
+            }
+        }),
         "flac" => claxon::FlacReader::open(path)
             .ok()
             .map(|r| r.streaminfo().bits_per_sample),
@@ -459,7 +646,14 @@ fn process_one(
     t0: Instant,
 ) -> Result<()> {
     if let Some(parent) = out_path.parent() {
-        std::fs::create_dir_all(parent).ok();
+        if !parent.as_os_str().is_empty() {
+            if parent.exists() && !parent.is_dir() {
+                bail!("输出目录 {} 已存在但不是目录", parent.display());
+            }
+            // 旧实现 create_dir_all(parent).ok() 吞掉失败，跑完整段处理后才报含糊的写盘错误。
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("创建输出目录 {} 失败", parent.display()))?;
+        }
     }
     // 先写同目录临时文件再 rename：中途失败/被取消不会留下半截成品，也不会碰坏已有的同名输出。
     let name = out_path
@@ -496,7 +690,7 @@ fn run_fast(
     input: &Path,
     out_path: &Path,
     report_path: &Path,
-    verbose: bool,
+    _verbose: bool,
     t0: Instant,
 ) -> Result<()> {
     let cfg = UpmixConfig {
@@ -534,7 +728,7 @@ fn run_fast(
     emit_progress(cli, "写入输出", Some(0.92));
     write_any(out_path, &output, Some(input))?;
     emit_progress(cli, "完成", Some(1.0));
-    if verbose || !cli.quiet {
+    if !cli.quiet {
         report(report_path, &output, t0);
     }
     Ok(())
@@ -542,39 +736,182 @@ fn run_fast(
 
 // ---------------------------------------------------------------- auto mode
 
+/// `--keep-stems` / 默认临时目录的清理守卫：只有既没指定 --stem-cache、也没
+/// --keep-stems 时才在 Drop 时删掉整个 base 目录。Drop 在正常返回、`?` 早退、
+/// panic 展开时都会跑：旧实现只在成功末尾 remove，任一步失败/取消都会在 /tmp
+/// 留下可能几百 MB 的 stems（默认目录名还只是 PID，可预测）。
+struct StemDirGuard {
+    path: PathBuf,
+    active: bool,
+}
+
+impl Drop for StemDirGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
 fn run_auto(
     cli: &Cli,
     input: &Path,
     out_path: &Path,
     report_path: &Path,
-    verbose: bool,
+    _verbose: bool,
     t0: Instant,
 ) -> Result<()> {
-    let base_tmp = cli.stem_cache.clone().unwrap_or_else(|| {
-        std::env::temp_dir().join(format!("upmix-stems-{}", std::process::id()))
-    });
-    // 每个输入单独一个子目录（路径哈希）：同批多个文件、同名不同路径、同 stem 不同扩展名
-    // 都不能共用同一份 stems/缓存。
+    // --stem-cache 给定时用用户目录（保留）；默认目录改成随机名 + 0700，用
+    // DirBuilder::create 而不是 create_dir_all().ok()：旧实现 PID 可预测，同机
+    // 其他用户可预置同名目录/符号链接（create_dir_all 跟随已有 symlink 视为成功），
+    // stems 默认 0755 别人能读。
+    let cache_given = cli.stem_cache.is_some();
+    let base_tmp = match &cli.stem_cache {
+        Some(c) => {
+            std::fs::create_dir_all(c)
+                .with_context(|| format!("创建 stems 缓存目录 {} 失败", c.display()))?;
+            c.clone()
+        }
+        None => {
+            let mut last_err: Option<std::io::Error> = None;
+            let mut made: Option<PathBuf> = None;
+            for attempt in 0..32u32 {
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                let cand = std::env::temp_dir().join(format!(
+                    "upmix-stems-{}-{nanos}-{attempt}",
+                    std::process::id()
+                ));
+                let mut b = std::fs::DirBuilder::new();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    b.mode(0o700);
+                }
+                match b.create(&cand) {
+                    Ok(()) => {
+                        made = Some(cand);
+                        break;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                        last_err = Some(e);
+                    }
+                    Err(e) => {
+                        last_err = Some(e);
+                        break;
+                    }
+                }
+            }
+            made.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "创建临时 stems 目录失败：{}",
+                    last_err
+                        .map(|e| e.to_string())
+                        .unwrap_or_else(|| "名字反复冲突".to_string())
+                )
+            })?
+        }
+    };
+    let _cleanup = StemDirGuard {
+        path: base_tmp.clone(),
+        active: !cache_given && !cli.keep_stems,
+    };
+    // 每个输入单独一个子目录（路径哈希 + 文件大小/mtime）：同批多个文件、同名不同路径、
+    // 同 stem 不同扩展名都不能共用同一份 stems/缓存。--stem-cache 跨次复用时，源文件
+    // 被替换（size/mtime 变化）也会得到新 key，不会复用旧歌的 stems。
     let tmp = {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         input.to_string_lossy().hash(&mut h);
-        let stem = input.file_stem().and_then(|s| s.to_str()).unwrap_or("track");
-        base_tmp.join(format!("{}-{:016x}", stem, h.finish()))
+        if let Ok(md) = std::fs::metadata(input) {
+            md.len().hash(&mut h);
+            if let Ok(t) = md.modified() {
+                if let Ok(d) = t.duration_since(std::time::UNIX_EPOCH) {
+                    d.as_nanos().hash(&mut h);
+                }
+            }
+        }
+        let stem = input
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "track".to_string());
+        let safe_stem: String = stem
+            .chars()
+            .map(|c| {
+                if c.is_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .take(64)
+            .collect();
+        let safe_stem = if safe_stem.is_empty() {
+            "track".to_string()
+        } else {
+            safe_stem
+        };
+        base_tmp.join(format!("{}-{:016x}", safe_stem, h.finish()))
     };
-    std::fs::create_dir_all(&tmp).ok();
+    std::fs::create_dir_all(&tmp)
+        .with_context(|| format!("创建 stems 临时目录 {} 失败", tmp.display()))?;
     emit_progress(cli, "读取音频", Some(0.02));
 
-    // 源采样率：wav/flac 读头（便宜）；其它格式只有内置分支顺手拿得到。
+    // 源采样率/位深/声道：wav/flac 读头（便宜）；其它格式只有外挂分支需要猜
+    // （内置分支迟早要 read_any）。旧实现对非 wav/flac 硬编码位深 24，16-bit 源
+    // 被标成 24-bit 写出；8-bit WAV 也会被标成 8-bit 导致写 WAV 失败。
     let mut src_sr_hint = probe_sample_rate(input).filter(|&r| r > 0);
-    if src_sr_hint.is_none() && cli.external_demucs {
-        src_sr_hint = crate::fileio::read_any(input)
-            .ok()
-            .map(|b| b.sample_rate)
-            .filter(|&r| r > 0);
+    let mut src_bits_hint = probe_bits(input);
+    let mut src_channels_hint = probe_channels(input);
+    if cli.external_demucs
+        && (src_sr_hint.is_none() || src_bits_hint.is_none() || src_channels_hint.is_none())
+    {
+        match crate::fileio::read_any(input) {
+            Ok(b) => {
+                if src_sr_hint.is_none() && b.sample_rate > 0 {
+                    src_sr_hint = Some(b.sample_rate);
+                }
+                if src_bits_hint.is_none() {
+                    src_bits_hint = Some(b.bits_per_sample);
+                }
+                if src_channels_hint.is_none() {
+                    src_channels_hint = Some(b.num_channels());
+                }
+            }
+            Err(e) => {
+                if !cli.quiet {
+                    eprintln!(
+                        "warning: 读不到 {} 的采样率/位深/声道数（{e}），按 44100 Hz/16-bit 处理",
+                        input.display()
+                    );
+                }
+            }
+        }
     }
-    let src_bits_hint = probe_bits(input).unwrap_or(24);
+    // 外挂 demucs 的非 wav/flac 源已通过 read_any 拿到真实位深，探测失败才退回
+    // 16-bit（demucs 输出默认 16-bit）；内置缓存复用拿不到解码位深时沿用旧的 24。
+    let default_bits = if cli.external_demucs { 16 } else { 24 };
+    let src_bits_hint = src_bits_hint.unwrap_or(default_bits).clamp(8, 32);
+    // auto 模式只接受立体声：旧实现只拦 <2，6 声道 5.1 输入被静默取前两轨降级。
+    if let Some(ch) = src_channels_hint {
+        if ch != 2 {
+            bail!("auto 模式要求立体声输入，实际 {ch} 声道（请先转成立体声）");
+        }
+    }
 
+    // 分离阶段在阻塞调用之前发：旧实现在 demucs/模型跑完才 emit，耗时最长的
+    // 分离期 GUI 一直停在“读取音频 0.02”。分离耗时不确定，不发 progress 字段。
+    emit_progress(
+        cli,
+        if cli.external_demucs {
+            "外挂 demucs 分离中…"
+        } else {
+            "内置模型分离中（推理较慢，进度条暂为不确定态）"
+        },
+        None,
+    );
     // 默认走内置引擎（纯 Rust + ONNX Runtime），不依赖 Python / pip。
     // 想用外挂的 demucs 就加 --external-demucs。
     let wanted = if cli.external_demucs {
@@ -591,15 +928,6 @@ fn run_auto(
         }
         None
     };
-    emit_progress(
-        cli,
-        if cli.external_demucs {
-            "外挂 demucs 分离中…"
-        } else {
-            "内置模型分离中（推理较慢，进度条暂为不确定态）"
-        },
-        None,
-    );
 
     let (vocals, drums, bass, other) = match wanted {
         Some(dir) => {
@@ -656,8 +984,11 @@ fn run_auto(
                     }
                     resample(&src, 44100)
                 };
-                if feed.num_channels() < 2 {
-                    bail!("input must be stereo for auto mode");
+                if feed.num_channels() != 2 {
+                    bail!(
+                        "input must be stereo for auto mode, found {} channels",
+                        feed.num_channels()
+                    );
                 }
                 let s = crate::builtin_sep::separate(&feed)?;
                 if cli.keep_stems || cli.stem_cache.is_some() {
@@ -673,7 +1004,6 @@ fn run_auto(
                             .with_context(|| format!("写 stems {} 失败", p.display()))?;
                     }
                 }
-                emit_progress(cli, "路由 5.1", Some(0.72));
                 // 模型内部固定 44.1k/32bit。把“位深”标回源值，采样率后面再重采样回源；
                 // 否则 24bit/192k 的原文件会被降成 32bit/44.1k。
                 let tag = |mut b: AudioBuffer| {
@@ -684,6 +1014,7 @@ fn run_auto(
             }
         }
     };
+    emit_progress(cli, "路由 5.1", Some(0.72));
     let stem_sr = vocals.sample_rate;
     let bits = vocals.bits_per_sample;
     let src_sr = src_sr_hint.filter(|&r| r > 0).unwrap_or(stem_sr);
@@ -735,16 +1066,13 @@ fn run_auto(
     write_any(out_path, &mixed, Some(input))?;
     emit_progress(cli, "完成", Some(1.0));
 
-    if cli.stem_cache.is_none() && !cli.keep_stems {
-        let _ = std::fs::remove_dir_all(&tmp);
-        let _ = std::fs::remove_dir(&base_tmp);
-    }
-    // `--keep-stems` 以前只把四轨留在临时目录里、一个字都不说，用户根本
-    // 不知道东西在哪。留在哪个目录必须打出来。
-    if cli.keep_stems && !cli.quiet {
+    // 清理交给函数开头的 StemDirGuard（失败/panic 也会删）。--keep-stems 时
+    // 四轨留在 tmp（批处理每个输入一个独立子目录，不再互相覆盖）；--quiet 也
+    // 必须把目录打出来——用户明确要了保留 stems，不给路径等于没给。
+    if cli.keep_stems {
         eprintln!("[auto] stems kept in {}", tmp.display());
     }
-    if verbose || !cli.quiet {
+    if !cli.quiet {
         report(report_path, &mixed, t0);
     }
     Ok(())
@@ -825,6 +1153,19 @@ fn probe_sample_rate(path: &Path) -> Option<u32> {
         "flac" => claxon::FlacReader::open(path)
             .ok()
             .map(|r| r.streaminfo().sample_rate),
+        _ => None,
+    }
+}
+
+/// 读文件的声道数（wav/flac 读头；其他格式返回 None，由调用方决定是否解码探测）。
+fn probe_channels(path: &Path) -> Option<usize> {
+    match ext_of(path).as_str() {
+        "wav" | "wave" => hound::WavReader::open(path)
+            .ok()
+            .map(|r| r.spec().channels as usize),
+        "flac" => claxon::FlacReader::open(path)
+            .ok()
+            .map(|r| r.streaminfo().channels as usize),
         _ => None,
     }
 }

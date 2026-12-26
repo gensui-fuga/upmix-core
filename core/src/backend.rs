@@ -286,7 +286,26 @@ pub fn plan(backend: Backend, caps: &Caps, device: Option<u32>) -> Result<EnvPla
         Backend::Cpu | Backend::DirectMl | Backend::CoreMl => None,
     };
     match want_device {
-        Some(d) => p.set.push(("CUDA_VISIBLE_DEVICES", d.to_string())),
+        Some(d) => {
+            // Caps.gpus 以前只收集不参与决策：单卡机传 --gpu-device 7 也能通过
+            // set_backend，然后写 CUDA_VISIBLE_DEVICES=7，错误拖到 ORT 建会话才爆。
+            // Linux 上能枚举到 DRM 卡时，按 NVIDIA 卡数校验范围（Windows/枚举不到
+            // 时保留交给驱动/ORT 判断）。
+            if caps.os == "linux" && !caps.gpus.is_empty() {
+                let nvidia = caps
+                    .gpus
+                    .iter()
+                    .filter(|g| g.vendor_id == 0x10de)
+                    .count();
+                if d as usize >= nvidia {
+                    return Err(format!(
+                        "设备号 {d} 超出本机 NVIDIA 显卡数（检测到 {nvidia} 块，可用范围 0..={}）",
+                        nvidia.saturating_sub(1)
+                    ));
+                }
+            }
+            p.set.push(("CUDA_VISIBLE_DEVICES", d.to_string()))
+        }
         // 关键：不设的时候要主动清掉。否则从「CUDA 设备 1」切回 CPU/Auto 后，
         // 上次设的 CUDA_VISIBLE_DEVICES=1 会留在环境里，之后再用 CUDA 就永远
         // 只能看见第 1 块卡——设置漏清的经典坑。
@@ -538,6 +557,21 @@ mod tests {
         assert!(auto.1.is_none(), "自动永远可用");
         let cpu = a.iter().find(|(b, _)| *b == Backend::Cpu).unwrap();
         assert!(cpu.1.is_none(), "CPU 永远可用");
+    }
+
+    #[test]
+    fn cuda_device_out_of_range_is_rejected() {
+        let mut c = caps_cuda_ready();
+        c.gpus = vec![GpuInfo {
+            card: "card0".to_string(),
+            vendor_id: 0x10de,
+            device_id: 0x1234,
+        }];
+        assert!(plan(Backend::Cuda, &c, Some(0)).is_ok());
+        let err = plan(Backend::Cuda, &c, Some(1)).unwrap_err();
+        assert!(err.contains("设备号"), "越界设备号应被拒绝：{err}");
+        let err = plan(Backend::Auto, &c, Some(3)).unwrap_err();
+        assert!(err.contains("设备号"), "Auto+越界设备号也应被拒绝：{err}");
     }
 
     #[test]

@@ -156,4 +156,39 @@ mod tests {
         assert!((stft.bin_hz(2048, 48000) - 24000.0).abs() < 1e-6);
         assert!((stft.bin_hz(1024, 48000) - 12000.0).abs() < 1e-6);
     }
+
+    /// 带边界补零的重建（与 `upmix::process_with_progress` 同一策略：前补 hop、后补 win）。
+    fn reconstruct_padded(stft: &mut Stft, sig: &[f64]) -> Vec<f64> {
+        let hop = stft.hop;
+        let win = stft.win_size;
+        let n = sig.len();
+        let mut padded = vec![0.0f64; hop + n + win];
+        padded[hop..hop + n].copy_from_slice(sig);
+        let acc = reconstruct(stft, &padded);
+        acc[hop..hop + n].to_vec()
+    }
+
+    /// 回归：重建误差必须覆盖首尾样本（旧断言只看 `win..n-win`，正好跳过
+    /// `[0, hop)` 的淡入区与结尾，把「首样本恒 0」这类边界 bug 全遮住了）。
+    #[test]
+    fn reconstruction_covers_first_and_last_samples() {
+        for win in [256usize, 1024] {
+            let mut stft = Stft::new(win);
+            let hop = stft.hop;
+            for n in [1usize, 100, hop, hop + 1, win, win + 1, win * 2 + 37] {
+                let sig: Vec<f64> = (0..n)
+                    .map(|i| ((i as f64) * 0.013).sin() * 0.7 + 0.1)
+                    .collect();
+                let out = reconstruct_padded(&mut stft, &sig);
+                assert_eq!(out.len(), n);
+                for i in 0..n {
+                    assert!(
+                        (out[i] - sig[i]).abs() < 1e-9,
+                        "win={win} n={n} 第 {i} 个样本重建误差 {}（首尾也要逐样本相等）",
+                        (out[i] - sig[i]).abs()
+                    );
+                }
+            }
+        }
+    }
 }

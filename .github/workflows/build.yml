@@ -68,14 +68,25 @@ jobs:
       - name: 取静态 ffmpeg（随包分发，用户不用自己装）
         run: |
           set -eux
-          # GitHub release 偶尔限流，重试 + 校验到的东西真是 xz 为止。
-          URL=https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz
+          # GitHub release 偶尔限流，重试 + 校验到的东西真是 xz、且 sha256 与同一次
+          # 发布的 checksums.sha256 一致为止。上游 latest 是滚动指针，所以只能和同一次
+          # 下载的清单对齐（manifest 与压缩包来自同一个 release，避免拿旧清单校新包）。
+          BASE=https://github.com/BtbN/FFmpeg-Builds/releases/download/latest
+          FILE=ffmpeg-master-latest-linux64-gpl.tar.xz
           for i in 1 2 3 4 5; do
-            curl -sL --retry 3 --retry-all-errors -o ff.tar.xz "$URL" || true
-            if xz -t ff.tar.xz 2>/dev/null; then break; fi
-            echo "attempt $i got a bad archive, retrying"; sleep 10
+            curl -sL --retry 3 --retry-all-errors -o ff.tar.xz "$BASE/$FILE" || true
+            curl -sL --retry 3 --retry-all-errors -o ff.sha256 "$BASE/checksums.sha256" || true
+            EXPECTED=$(grep -E '  ffmpeg-master-latest-linux64-gpl\.tar\.xz$' ff.sha256 2>/dev/null | awk '{print $1}' || true)
+            if xz -t ff.tar.xz 2>/dev/null && [ -n "$EXPECTED" ] \
+              && echo "$EXPECTED  ff.tar.xz" | sha256sum -c -; then
+              break
+            fi
+            echo "attempt $i got a bad archive or checksum, retrying"; sleep 10
           done
           xz -t ff.tar.xz
+          EXPECTED=$(grep -E '  ffmpeg-master-latest-linux64-gpl\.tar\.xz$' ff.sha256 | awk '{print $1}')
+          test -n "$EXPECTED"
+          echo "$EXPECTED  ff.tar.xz" | sha256sum -c -
           tar xf ff.tar.xz
           FF=$(find . -maxdepth 3 -type f -name ffmpeg | head -1)
           test -n "$FF"
@@ -92,7 +103,16 @@ jobs:
       - name: 预取模型（打进包，用户首次运行就不用联网）
         run: |
           set -eux
-          ./target/release/upmix-core --prepare-model --outdir models
+          # 联网下载可能被一次抖动打断：有限重试，并断言模型文件确实落盘。
+          ok=0
+          for i in 1 2 3; do
+            if ./target/release/upmix-core --prepare-model --outdir models; then ok=1; break; fi
+            echo "prepare-model 第 $i 次失败，10 秒后重试"
+            sleep 10
+          done
+          test "$ok" -eq 1
+          test -f models/manifest.json
+          test -n "$(find models -maxdepth 1 -type f ! -name manifest.json -print -quit)"
           ls -la models/
 
       - name: 自动分离批量冒烟测试（验引擎只加载一次）
@@ -138,8 +158,12 @@ jobs:
         # 这也正好是发行包里的真实布局。
         run: |
           set -eux
-          ./target/release/upmix-core --prepare-model --outdir target/release/models
-          test -d target/release/models
+          # 直接复用上一步「预取模型」下好的 models/，不再联网 --prepare-model
+          # （多一次外网请求就多一个能阻断 tag 发布的失败点）。
+          mkdir -p target/release/models
+          cp -a models/. target/release/models/
+          test -f target/release/models/manifest.json
+          test -n "$(find target/release/models -maxdepth 1 -type f ! -name manifest.json -print -quit)"
 
       - name: 端到端功能测试（真二进制 + 真音频）
         # 单元测试只覆盖纯逻辑，而用户踩到的坑全在「真二进制 + 真文件」这条路上：
@@ -165,6 +189,7 @@ jobs:
 
   desktop-linux:
     # 新界面：Electron + Chromium Web 前端（旧 upmix-gui 仍在 linux job 构建，互不影响）。
+    # 范围固定为 Linux x64：Windows 仍只有旧的 egui legacy GUI，没有 Electron 包（README 已注明）。
     runs-on: ubuntu-24.04
     needs: [linux]
     steps:
@@ -188,7 +213,7 @@ jobs:
         run: |
           set -eux
           npx @electron/packager . Upmix --platform=linux --arch=x64 --out=dist --overwrite \
-            --asar --ignore='^/(dist|node_modules|renderer/preview-assets)($|/)'
+            --asar --ignore='^/(dist|node_modules|renderer/preview-assets)($|/)|\.log$'
           ls -la dist
 
       - name: 放进 Rust 核心、ffmpeg 与分离模型
@@ -196,14 +221,19 @@ jobs:
           set -eux
           CORE=$(find rust-art -type f -name upmix-core | head -1)
           FF=$(find rust-art -type f \( -name dist-ffmpeg -o -name ffmpeg \) | head -1)
-          test -n "$CORE" && test -n "$FF"
+          MODELS=$(find rust-art -type d -name models | head -1)
+          test -n "$CORE" && test -n "$FF" && test -n "$MODELS"
           R=desktop/dist/Upmix-linux-x64/resources
           mkdir -p "$R/bin"
           cp "$CORE" "$R/bin/upmix-core"
           cp "$FF" "$R/bin/ffmpeg"
           chmod +x "$R/bin/upmix-core" "$R/bin/ffmpeg"
-          (cd "$R/bin" && ./upmix-core --prepare-model --outdir models)
-          test -d "$R/bin/models"
+          # 复用 upmix-linux 里已经下好的模型：desktop-linux 是全新 runner，
+          # 本地没有模型缓存，再跑 --prepare-model 就是重新联网下载（一次抖动就阻断发版）。
+          mkdir -p "$R/bin/models"
+          cp -a "$MODELS/." "$R/bin/models/"
+          test -f "$R/bin/models/manifest.json"
+          test -n "$(find "$R/bin/models" -maxdepth 1 -type f ! -name manifest.json -print -quit)"
 
       - name: 压缩
         run: |
@@ -259,10 +289,25 @@ jobs:
         shell: pwsh
         run: |
           $u = "https://github.com/GyanD/codexffmpeg/releases/download/7.1/ffmpeg-7.1-essentials_build.zip"
+          # 7.1 是固定 tag，sha256 固定（2026-12-26 实测下载该资产计算，size=92100272）：
+          # 下载损坏/被替换都会在这里失败，而不是悄悄被打进发行包。
+          $want = "fa7d4d7e795db0e2503f49f105f46ed5852386f0cfdd819899be3b65ebde24fc"
+          $ok = $false
           for ($i = 1; $i -le 5; $i++) {
             curl.exe -sL --retry 3 -o ff.zip $u
-            try { Expand-Archive ff.zip -DestinationPath ff -Force; break } catch { Write-Host "attempt $i failed, retry"; Start-Sleep 10 }
+            if (Test-Path ff.zip) {
+              $got = (Get-FileHash ff.zip -Algorithm SHA256).Hash.ToLower()
+              if ($got -eq $want) {
+                try { Expand-Archive ff.zip -DestinationPath ff -Force; $ok = $true; break } catch { Write-Host "attempt $i unzip failed, retry" }
+              } else {
+                Write-Host "attempt $i sha256 mismatch: $got"
+              }
+            } else {
+              Write-Host "attempt $i download failed"
+            }
+            Start-Sleep 10
           }
+          if (-not $ok) { Write-Host "ffmpeg 7.1 essentials 下载、sha256 校验或解压失败"; exit 1 }
           Copy-Item (Get-ChildItem -Recurse ff -Filter ffmpeg.exe | Select-Object -First 1).FullName ffmpeg.exe
           .\ffmpeg.exe -version | Select-Object -First 1
 
@@ -395,11 +440,11 @@ jobs:
         run: |
           set -eux
           # download-artifact 会保留上传时的目录结构，用 find 定位，不猜路径。
-          GUI=$(find upmix-linux -type f -name upmix-gui | head -1)
-          CORE=$(find upmix-linux -type f -name upmix-core | head -1)
-          TUI=$(find upmix-linux -type f -name upmix-tui | head -1)
-          LFF=$(find upmix-linux -type f -name 'ffmpeg' -o -type f -name 'dist-ffmpeg' -o -type f -name 'ffmpeg-*' | head -1)
-          test -n "$GUI" && test -n "$LFF"
+          GUI=$(find upmix-linux -type f -name upmix-gui -print -quit)
+          CORE=$(find upmix-linux -type f -name upmix-core -print -quit)
+          TUI=$(find upmix-linux -type f -name upmix-tui -print -quit)
+          LFF=$(find upmix-linux -type f \( -name 'ffmpeg' -o -name 'dist-ffmpeg' -o -name 'ffmpeg-*' \) -print -quit)
+          test -n "$GUI" && test -n "$CORE" && test -n "$TUI" && test -n "$LFF"
           chmod +x "$GUI" "$CORE" "$TUI" "$LFF"
           LDIR=$(dirname "$GUI")
           # 旧 egui GUI 改名 legacy：2.x 起主 GUI 是 Electron 的 Upmix（upmix-desktop-*.tar.gz）
@@ -412,16 +457,20 @@ jobs:
           (cd "$LDIR" && tar czf "$GITHUB_WORKSPACE/upmix-core-linux-x86_64.tar.gz" \
              upmix-gui-legacy upmix-core upmix-tui ffmpeg models)
 
-          WEXES=$(find upmix-windows -type f -name '*.exe')
-          WFF=$(find upmix-windows -type f -name 'ffmpeg.exe' | head -1)
-          WGUI=$(find upmix-windows -type f -name 'upmix-gui.exe' | head -1)
+          WFF=$(find upmix-windows -type f -name 'ffmpeg.exe' -print -quit)
+          WGUI=$(find upmix-windows -type f -name 'upmix-gui.exe' -print -quit)
+          WCORE=$(find upmix-windows -type f -name 'upmix-core.exe' -print -quit)
+          # 先判空再取 dirname：`dirname ""` 会输出 `.`，旧写法 `test -n "$WDIR"`
+          # 永远通过，找不到主程序时会把 zip 打在 workspace 根而不是在这里失败。
+          test -n "$WGUI" && test -n "$WCORE" && test -n "$WFF"
           WDIR=$(dirname "$WGUI")
-          test -n "$WDIR" && test -n "$WFF"
+          test -f "$WDIR/upmix-gui.exe" && test -f "$WDIR/upmix-core.exe"
           # 同样把旧 egui GUI 改名 legacy（Windows 暂无 Electron 打包）
           mv "$WGUI" "$WDIR/upmix-gui-legacy.exe"
           # ffmpeg.exe 在 artifact 根目录，不在 target/release 里，得手动放过去。
           cp "$WFF" "$WDIR/ffmpeg.exe"
           cp -r "$MODELS" "$WDIR/models"
+          test -f "$WDIR/models/manifest.json"
           (cd "$WDIR" && zip -r -q "$GITHUB_WORKSPACE/upmix-core-windows-x86_64.zip" . -i '*.exe' -i 'models/*')
           # 桌面（Electron）包在 artifact 子目录里，复制到工作区根才匹配 release 的 files 列表
           DTAR=$(find upmix-desktop-linux -type f -name 'upmix-desktop-linux-x64.tar.gz' | head -1)
@@ -431,6 +480,7 @@ jobs:
 
       - uses: softprops/action-gh-release@v2
         with:
+          fail_on_unmatched_files: true
           files: |
             upmix-core-linux-x86_64.tar.gz
             upmix-core-windows-x86_64.zip

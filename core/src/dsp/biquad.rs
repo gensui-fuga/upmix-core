@@ -32,8 +32,24 @@ impl Biquad {
         }
     }
 
+    /// 单位直通（系数非法时的安全退路；b0=1，其余为 0）。
+    pub fn unity() -> Self {
+        Self::new(1.0, 0.0, 0.0, 0.0, 0.0)
+    }
+
     /// Low-pass with cutoff `f` (Hz) and resonance `q`.
+    ///
+    /// RBJ 公式只在 `0 < f < Nyquist` 且 `q > 0` 时成立：f 超过 Nyquist 会让
+    /// 极点跑出单位圆、指数发散；q=0 直接变 NaN。公开构造器可能被库调用者传入
+    /// 任意值，所以这里把非法输入退化成单位直通，把过高的 f 钳到 0.45·sr。
     pub fn lowpass(sample_rate: f64, f: f64, q: f64) -> Self {
+        if !(sample_rate.is_finite() && sample_rate > 0.0)
+            || !(f.is_finite() && f > 0.0)
+            || !(q.is_finite() && q > 0.0)
+        {
+            return Self::unity();
+        }
+        let f = f.min(sample_rate * 0.45);
         let w0 = 2.0 * PI * f / sample_rate;
         let (sn, cs) = w0.sin_cos();
         let alpha = sn / (2.0 * q);
@@ -47,7 +63,15 @@ impl Biquad {
     }
 
     /// High-pass with cutoff `f` (Hz) and resonance `q`.
+    /// 参数校验与钳位规则同 [`Biquad::lowpass`]。
     pub fn highpass(sample_rate: f64, f: f64, q: f64) -> Self {
+        if !(sample_rate.is_finite() && sample_rate > 0.0)
+            || !(f.is_finite() && f > 0.0)
+            || !(q.is_finite() && q > 0.0)
+        {
+            return Self::unity();
+        }
+        let f = f.min(sample_rate * 0.45);
         let w0 = 2.0 * PI * f / sample_rate;
         let (sn, cs) = w0.sin_cos();
         let alpha = sn / (2.0 * q);
@@ -74,12 +98,16 @@ impl Biquad {
     /// `inf/inf = NaN` 的全局增益，六个声道一起变 NaN，最后在 PCM 量化时被
     /// 饱和成 0 —— **整份输出是纯静音，而且不报任何错**。
     pub fn allpass1(sample_rate: f64, f: f64) -> Self {
-        // 留出余量：f/sr 上限取 0.45，此时 tan(0.45π) ≈ 6.3，a ≈ 0.73，稳定。
-        let f = if sample_rate > 0.0 {
-            f.max(0.0).min(sample_rate * 0.45)
-        } else {
-            0.0
-        };
+        // 非法采样率 / f 非正 / NaN → 单位直通。旧代码把 f<=0 钳到 0，t=0 → a=-1，
+        // debug_assert 直接 panic；极小正 f 也会因舍入得到同一个 a=-1（极点落在单位圆上）。
+        if !(sample_rate.is_finite() && sample_rate > 0.0)
+            || !(f.is_finite() && f > 0.0)
+        {
+            return Self::unity();
+        }
+        // 上限 0.45·sr 留出稳定余量（tan(0.45π)≈6.3，a≈0.73）；下限 1e-9·sr 保证
+        // |a| 离 1 仍有一段可表示的距离，不会因 f64 舍入落到 -1。
+        let f = f.clamp(sample_rate * 1e-9, sample_rate * 0.45);
         let t = (PI * f / sample_rate).tan();
         let a = (t - 1.0) / (t + 1.0);
         debug_assert!(a.abs() < 1.0, "allpass1 不稳定：a={a}, f={f}, sr={sample_rate}");
@@ -150,6 +178,12 @@ impl Lr4 {
             *v = self.process(*v);
         }
     }
+
+    /// 清空两级滤波器的延迟状态（系数不变；系数若已是 NaN 则救不回来）。
+    pub fn reset(&mut self) {
+        self.s1.reset();
+        self.s2.reset();
+    }
 }
 
 /// A short chain of first-order all-pass filters used to decorrelate a signal
@@ -176,6 +210,13 @@ impl AllpassChain {
                 y = s.process(y);
             }
             *v = y;
+        }
+    }
+
+    /// 清空每一级的状态，复用同一组系数（例如分块流式处理时）。
+    pub fn reset(&mut self) {
+        for s in &mut self.stages {
+            s.reset();
         }
     }
 }
@@ -286,5 +327,88 @@ mod tests {
                 assert!(peak < 10.0, "sr={sr} freqs={freqs:?}: 输出发散，峰值 {peak}");
             }
         }
+    }
+
+    #[test]
+    fn invalid_biquad_params_fall_back_to_stable_filters() {
+        // q=0 / f>Nyquist / 采样率 0 / NaN 都必须给出有限输出，而不是 NaN 或发散。
+        for (sr, f, q) in [
+            (0.0, 100.0, 0.707),
+            (48000.0, 1e6, 0.707),
+            (48000.0, 100.0, 0.0),
+            (48000.0, f64::NAN, 0.707),
+            (48000.0, -100.0, 0.707),
+            (f64::NAN, 100.0, 0.707),
+        ] {
+            let mut lp = Biquad::lowpass(sr, f, q);
+            let mut hp = Biquad::highpass(sr, f, q);
+            for i in 0..2000 {
+                let x = (i as f64 * 0.1).sin();
+                assert!(lp.process(x).is_finite(), "lowpass({sr},{f},{q}) 输出非有限");
+                assert!(hp.process(x).is_finite(), "highpass({sr},{f},{q}) 输出非有限");
+            }
+            // 非法采样率直接是单位直通：输出与输入逐样本相同。
+            if !(sr.is_finite() && sr > 0.0) {
+                let mut u = Biquad::lowpass(sr, f, q);
+                assert_eq!(u.process(0.25), 0.25);
+            }
+        }
+    }
+
+    #[test]
+    fn allpass1_handles_bad_or_extreme_cutoff() {
+        for f in [0.0, -5.0, f64::NAN, 1e-20, 1e9, f64::INFINITY] {
+            for sr in [0.0, -1.0, f64::NAN, 48000.0] {
+                let mut ap = Biquad::allpass1(sr, f);
+                let mut peak = 0.0f64;
+                for i in 0..2000 {
+                    let v = ap.process((i as f64 * 0.07).sin());
+                    assert!(v.is_finite(), "allpass1({sr},{f}) 输出非有限");
+                    peak = peak.max(v.abs());
+                }
+                assert!(peak < 2.0, "allpass1({sr},{f}) 发散峰值 {peak}");
+            }
+        }
+    }
+
+    #[test]
+    fn lr4_lowpass_plus_highpass_reconstructs_signal() {
+        let sr = 48000.0;
+        let n = 48000;
+        let mut lp = Lr4::lowpass(sr, 1000.0);
+        let mut hp = Lr4::highpass(sr, 1000.0);
+        for i in 0..n {
+            let x = (2.0 * PI * 1000.0 * i as f64 / sr).sin();
+            let sum = lp.process(x) + hp.process(x);
+            if i > n / 4 {
+                assert!((sum - x).abs() < 1e-6, "LR4 LP+HP 在第 {i} 样本不合一：{sum} vs {x}");
+            }
+        }
+    }
+
+    #[test]
+    fn reset_clears_filter_state() {
+        let mut fresh = Lr4::lowpass(48000.0, 150.0);
+        let mut used = Lr4::lowpass(48000.0, 150.0);
+        for i in 0..1000 {
+            let x = (i as f64 * 0.05).sin();
+            used.process(x);
+        }
+        used.reset();
+        for i in 0..1000 {
+            let x = (i as f64 * 0.05).sin();
+            let a = fresh.process(x);
+            let b = used.process(x);
+            assert!((a - b).abs() < 1e-12, "reset 后状态没清干净");
+        }
+        let mut chain = AllpassChain::new(48000.0, &[300.0, 1200.0]);
+        chain.process_block(&mut [0.1, -0.2, 0.3]);
+        chain.reset();
+        let mut cold = AllpassChain::new(48000.0, &[300.0, 1200.0]);
+        let mut a = [0.1, -0.2, 0.3];
+        let mut b = [0.1, -0.2, 0.3];
+        chain.process_block(&mut a);
+        cold.process_block(&mut b);
+        assert_eq!(a, b, "AllpassChain reset 后与全新链输出不一致");
     }
 }

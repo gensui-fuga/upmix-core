@@ -116,6 +116,16 @@ impl AudioBuffer {
         if self.data.is_empty() {
             bail!("buffer has no channels");
         }
+        if self.num_channels() > u16::MAX as usize {
+            bail!(
+                "too many channels: {} (max {})",
+                self.num_channels(),
+                u16::MAX
+            );
+        }
+        if self.sample_rate == 0 {
+            bail!("sample_rate is 0 (corrupt or invalid audio header)");
+        }
         let n = self.data[0].len();
         if self.data.iter().any(|c| c.len() != n) {
             bail!("channels have differing lengths");

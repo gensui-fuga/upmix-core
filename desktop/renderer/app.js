@@ -9,6 +9,59 @@ const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
 
 const api = window.upmix || null;
+const isAppShell = location.protocol === 'app:';
+const reduceMQ = typeof window.matchMedia === 'function' ? window.matchMedia('(prefers-reduced-motion: reduce)') : null;
+function prefReduce() { return !!(reduceMQ && reduceMQ.matches); }
+
+// 与 desktop/main.js 的 AUDIO_EXTS 保持一致
+const AUDIO_EXTS = new Set([
+  'flac', 'wav', 'wave', 'mp3', 'm4a', 'mp4', 'aac', 'ogg', 'oga', 'opus', 'wma', 'aiff',
+  'aif', 'alac', 'ape', 'wv', 'mpc', 'caf', 'mka', 'w64', 'amr', 'ac3', 'dts', 'm4b',
+]);
+
+/** 统一 basename：Windows 反斜杠与 POSIX 斜杠都识别 */
+function baseName(p) {
+  const parts = String(p || '').split(/[\\/]/).filter(Boolean);
+  return parts.length ? parts[parts.length - 1] : '';
+}
+/** 父目录名（同名文件在列表里区分来源） */
+function parentName(p) {
+  const parts = String(p || '').split(/[\\/]/).filter(Boolean);
+  return parts.length >= 2 ? parts[parts.length - 2] : '';
+}
+/** 去重用的规范化路径：统一斜杠、去尾斜杠、Windows 下忽略大小写 */
+function normPath(p) {
+  let s = String(p || '').trim().replace(/\\/g, '/');
+  while (s.length > 1 && s.endsWith('/')) s = s.slice(0, -1);
+  if (/^[A-Za-z]:/.test(s) || (api && api.platform === 'win32')) s = s.toLowerCase();
+  return s;
+}
+function isAudioPath(p) {
+  const s = String(p || '');
+  const i = s.lastIndexOf('.');
+  return i > 0 && AUDIO_EXTS.has(s.slice(i + 1).toLowerCase());
+}
+
+// 主世界错误上报（preload 隔离世界的 window error 收不到这里的运行时异常）
+function reportClientError(msg) {
+  try { if (api && typeof api.reportError === 'function') api.reportError(String(msg)); } catch (e) { /* ignore */ }
+}
+window.addEventListener('error', (e) => {
+  try {
+    if (e && e.target && e.target !== window) {
+      const t = e.target;
+      reportClientError(`resource load failed: ${t.tagName || '?'} ${t.src || t.href || ''}`);
+      return;
+    }
+    reportClientError(`${e.message || 'error'} @ ${e.filename || ''}:${e.lineno || 0}`);
+  } catch (err) { /* ignore */ }
+}, true);
+window.addEventListener('unhandledrejection', (e) => {
+  try {
+    const r = e && e.reason;
+    reportClientError('unhandledrejection: ' + (r && r.stack ? r.stack : String(r)));
+  } catch (err) { /* ignore */ }
+});
 
 // ---------------------------------------------------------------------------
 // Theme presets (surface + ink + fallback accent; Monet overrides accent roles)
@@ -49,6 +102,8 @@ const DEFAULTS = {
   selected: 0,
   selectedPath: '',
   manualFiles: [],
+  lastLight: 'plain',
+  lastDark: 'ink',
   fast: { lfeGain: -3, surGain: -3, surDelay: 12, vocal: 2, win: 4096 },
   auto: { vocalCenter: 1, vocalWidth: 0.3, drumCenter: 0.15, otherSurround: 0.6, lfeGain: -3, lfeHz: 150 },
   wallpaperPath: '',
@@ -73,12 +128,14 @@ let saveTimer2 = null;
 // Toast
 // ---------------------------------------------------------------------------
 let toastTimer = null;
-function toast(msg) {
+function toast(msg, ms) {
   const el = $('#toast');
   el.textContent = msg;
   el.classList.add('show');
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => el.classList.remove('show'), 1900);
+  // 含路径/原因的长消息多停一会，别没来得及看就消失
+  const wait = Number.isFinite(ms) ? ms : Math.min(6000, 1900 + Math.max(0, String(msg).length - 20) * 40);
+  toastTimer = setTimeout(() => el.classList.remove('show'), wait);
 }
 
 // ---------------------------------------------------------------------------
@@ -124,11 +181,12 @@ function seedFromPixels(data) {
     bins[bi] += w;
     sums[bi][0] += r * w; sums[bi][1] += g * w; sums[bi][2] += b * w;
   }
-  if (!n) return '#0B57D0';
+  if (!n) return null;
   let best = 0;
   for (let i = 1; i < 12; i++) if (bins[i] > bins[best]) best = i;
+  // 低饱和/灰图：返回 null 交给主题默认强调色（M3 对中性种子会生成青色调色板，和图片无关）
   if (bins[best] < 0.02 * n) {
-    return rgbToHex(avg[0] / n, avg[1] / n, avg[2] / n);
+    return null;
   }
   const w = bins[best];
   return rgbToHex(sums[best][0] / w, sums[best][1] / w, sums[best][2] / w);
@@ -166,6 +224,15 @@ function effectiveSeed() {
   }
   return null;
 }
+function seedSourceLabel() {
+  if (!state.monet) return '已关闭';
+  if (state.monetWallpaper && state.seeds.wallpaper) return '来自壁纸';
+  if (state.monetCards) {
+    for (let i = 0; i < 4; i++) if (state.seeds.cards[i]) return `来自卡片 ${i + 1}`;
+  }
+  const anySeed = state.seeds.wallpaper || state.seeds.cards.some(Boolean);
+  return anySeed ? '图片为中性色 · 默认' : '默认';
+}
 
 /** 压缩成 ≤max px 的 JPEG dataURL（≤~200KB），用于把壁纸/卡片图持久化进 settings.json */
 async function compressImage(url, max = 900) {
@@ -187,12 +254,13 @@ async function compressImage(url, max = 900) {
 function applyTheme() {
   const html = document.documentElement;
   const preset = THEMES.find(t => t.id === state.theme) || THEMES[1];
-  const dark = DARK_THEMES.has(state.theme);
-  html.dataset.theme = state.theme;
+  state.theme = preset.id;
+  const dark = DARK_THEMES.has(preset.id);
+  html.dataset.theme = preset.id;
   html.dataset.glass = state.glass;
 
   const root = html.style;
-  let accent, onAccent, soft, softInk;
+  let accent, onAccent;
   if (state.monet) {
     const seed = effectiveSeed() || preset.accent;
     state.seedHex = seed;
@@ -200,23 +268,42 @@ function applyTheme() {
     const s = dark ? theme.schemes.dark : theme.schemes.light;
     accent = hexFromArgb(s.primary);
     onAccent = hexFromArgb(s.onPrimary);
-    soft = hexFromArgb(s.primaryContainer);
-    softInk = hexFromArgb(s.onPrimaryContainer);
-    root.setProperty('--accent-soft', soft);
-    root.setProperty('--accent-soft-ink', softInk);
+    root.setProperty('--accent-soft', hexFromArgb(s.primaryContainer));
+    root.setProperty('--accent-soft-ink', hexFromArgb(s.onPrimaryContainer));
   } else {
     accent = preset.accent;
     onAccent = dark ? '#0F1B24' : '#ffffff';
     state.seedHex = accent;
-    root.setProperty('--accent-soft', dark ? 'rgba(255,255,255,.14)' : 'rgba(' + hexToRgb(accent).join(',') + ',.12)');
-    root.setProperty('--accent-soft-ink', accent);
+    // 关闭 Monet 时交还给 CSS 主题预设（内联值会压死各主题自己的 accent-soft-ink）
+    root.removeProperty('--accent-soft');
+    root.removeProperty('--accent-soft-ink');
   }
   const [ar, ag, ab] = hexToRgb(accent);
   root.setProperty('--accent', accent);
   root.setProperty('--accent-rgb', `${ar}, ${ag}, ${ab}`);
   root.setProperty('--on-accent', onAccent);
 
-  // glass transparency
+  applyTransparency();
+
+  // motion：系统 prefers-reduced-motion 与手动「减少动效」取或集，避免内联 --motion 压死系统偏好
+  const reduce = state.reduceMotion || prefReduce();
+  root.setProperty('--motion', reduce ? '0.01' : String(state.speed));
+  html.classList.toggle('reduce-motion', reduce);
+
+  // seed readout
+  $('#seed-hex').textContent = state.seedHex.toUpperCase();
+  $('#seed-dot').style.background = state.seedHex;
+  $('#monet-state').textContent = seedSourceLabel();
+  // quick theme button icon
+  $('#btn-quick-theme').innerHTML = `<span class="ms" aria-hidden="true">${ICONS[dark ? 'light_mode' : 'dark_mode']}</span>`;
+  // 主题/取色变了 → 默认壁纸（也是液态玻璃折射的底）需要重画；用户自己设了壁纸就不动
+  if (!state.images.wallpaper) applyWallpaper();
+  scheduleGlass();
+}
+
+/** 只更新透明度相关变量（滑块 input 用，避免每个刻度都重跑整套 Monet 调色板 + 主题重绘） */
+function applyTransparency() {
+  const root = document.documentElement.style;
   const a = state.cardAlpha / 100;
   root.setProperty('--card-a', '1');
   root.setProperty('--frost-a', (0.62 * a).toFixed(3));
@@ -224,20 +311,6 @@ function applyTheme() {
   // 液态玻璃：表面色叠得越实，文字对比越稳（暗色主题尤其需要——浅色壁纸透上来会压对比）
   const darkTheme = DARK_THEMES.has(state.theme);
   root.setProperty('--glass-tint-a', ((darkTheme ? 0.42 : 0.30) * a + (darkTheme ? 0.18 : 0.10)).toFixed(3));
-
-  // motion
-  root.setProperty('--motion', state.reduceMotion ? '0.01' : String(state.speed));
-  html.classList.toggle('reduce-motion', state.reduceMotion);
-
-  // seed readout
-  $('#seed-hex').textContent = state.seedHex.toUpperCase();
-  $('#seed-dot').style.background = state.seedHex;
-  $('#monet-state').textContent = state.monet ? (effectiveSeed() ? '来自图片' : '默认') : '已关闭';
-  // quick theme button icon
-  $('#btn-quick-theme').innerHTML = `<span class="ms">${ICONS[dark ? 'light_mode' : 'dark_mode']}</span>`;
-  // 主题/取色变了 → 默认壁纸（也是液态玻璃折射的底）需要重画；用户自己设了壁纸就不动
-  if (!state.images.wallpaper) applyWallpaper();
-  scheduleGlass();
 }
 
 // ---------------------------------------------------------------------------
@@ -355,6 +428,7 @@ function applyWallpaper() {
     el.style.backgroundPosition = '';
   }
   updateThumb('wallpaper', custom);
+  pruneGlassTex();
   scheduleGlass();
 }
 
@@ -363,8 +437,19 @@ function updateThumb(kind, url) {
   if (!el) return;
   el.style.backgroundImage = url ? `url("${url}")` : '';
   const nameEl = kind === 'wallpaper' ? $('#wallpaper-name') : $(`#card-name-${kind}`);
-  if (kind !== 'wallpaper' && nameEl) nameEl.textContent = url ? (state.cardPaths[kind].split('/').pop() || '自定义图片') : '未设置';
-  if (kind === 'wallpaper' && nameEl) nameEl.textContent = url ? (state.wallpaperPath ? state.wallpaperPath.split('/').pop() : '自定义图片') : '主题壁纸（默认）';
+  if (!nameEl) return;
+  let label, title;
+  if (kind === 'wallpaper') {
+    const p = state.wallpaperPath || '';
+    label = url ? (baseName(p) || '自定义图片') : '主题壁纸（默认）';
+    title = url ? p : '';
+  } else {
+    const p = (state.cardPaths && state.cardPaths[kind]) || '';
+    label = url ? (baseName(p) || '自定义图片') : '未设置';
+    title = url ? p : '';
+  }
+  nameEl.textContent = label;
+  nameEl.title = title;
 }
 
 function applyCardImages() {
@@ -372,7 +457,9 @@ function applyCardImages() {
     const card = document.getElementById(id);
     if (!card) return;
     const img = state.images.cards[i];
-    // 液态玻璃且设了卡片图：由 .lens-bg 展示（带折射），不再叠 card-bg/scrim
+    // 恢复/预览设定的卡片图也要刷新设置页缩略图与名称
+    updateThumb(i, img);
+    // 液态玻璃且设了卡片图：作为玻璃折射源（GLASS.tex）展示，不再叠 card-bg/scrim
     const useLens = state.glass === 'liquid' && !!img;
     let bg = card.querySelector(':scope > .card-bg');
     let scrim = card.querySelector(':scope > .card-scrim');
@@ -393,6 +480,7 @@ function applyCardImages() {
       card.classList.remove('has-image');
     }
   });
+  pruneGlassTex();
   applyGlassLayers();
 }
 
@@ -461,9 +549,9 @@ void main() {
   float lum = dot(col, vec3(0.2126, 0.7152, 0.0722));
   col = mix(vec3(lum), col, u_opt.x) * u_opt.y;
 
-  // 色散：R/B 沿法线镜像方向错开（只在 bevel 带内）
+  // 色散：R/B 沿边缘切向错开（只在 bevel 带内）
   float partMask = (1.0 - smoothstep(0.0, bevel * 1.8, inset)) * smoothstep(0.0, 1.5, inset);
-  vec2 part = n.yx * 0.5 * u_shape.w * partMask * (0.6 + 0.4 * abs(n.y));
+  vec2 part = vec2(n.y, -n.x) * 0.5 * u_shape.w * partMask * (0.6 + 0.4 * abs(n.y));
   vec2 uvR = uvAt(pageP + part);
   vec2 uvB = uvAt(pageP - part);
   col.r = mix(texture2D(u_blur, uvR).r, col.r, 0.15);
@@ -484,7 +572,7 @@ void main() {
   float hair = (1.0 - smoothstep(0.0, 1.0, inset)) * u_opt.w;
   col = mix(col, vec3(1.0), hair * 0.35);
 
-  float aa = smoothstep(0.8, -0.8, dist);
+  float aa = 1.0 - smoothstep(-0.8, 0.8, dist);
   gl_FragColor = vec4(col, aa);
 }`;
 
@@ -539,22 +627,56 @@ function glassUpload(gl, tex, source) {
   gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
 }
 
+const GLASS_TEX_MAX = 6;    // GLASS.tex 最多保留 6 个源（LRU），换主题/换图时由 pruneGlassTex 清旧项
+const GLASS_MAX_SIDE = 2048; // 大图先缩到最长边 ≤2048 再 blur/上传，避免 12MP 原图吃几十 MB + 显存
+
+/** 只保留当前壁纸/卡片图/默认壁纸还在用的源，其余 GLASS.tex 项释放（Image + blur canvas + dataURL key） */
+function pruneGlassTex() {
+  const keep = new Set();
+  if (state.images.wallpaper) keep.add(state.images.wallpaper);
+  if (state.images.cards) for (const c of state.images.cards) if (c) keep.add(c);
+  if (state.defaultWall) keep.add(state.defaultWall);
+  for (const k of [...GLASS.tex.keys()]) {
+    if (!keep.has(k)) GLASS.tex.delete(k);
+  }
+}
+
 /** 背景源 → { img, blur, w, h }。blur 用 canvas 2D filter 预模糊（对应 FlClash hazeBlur 15.6dp）。 */
 function glassBundle(src) {
-  if (GLASS.tex.has(src)) return GLASS.tex.get(src);
+  if (GLASS.tex.has(src)) {
+    const hit = GLASS.tex.get(src);
+    GLASS.tex.delete(src); GLASS.tex.set(src, hit); // LRU：命中挪到最新
+    return hit;
+  }
   const p = (async () => {
     const img = await loadImage(src);
-    const w = img.naturalWidth || img.width, h = img.naturalHeight || img.height;
+    const sw = img.naturalWidth || img.width, sh = img.naturalHeight || img.height;
+    const k = Math.min(1, GLASS_MAX_SIDE / Math.max(sw, sh, 1));
+    const w = Math.max(1, Math.round(sw * k)), h = Math.max(1, Math.round(sh * k));
+    let sharp = img;
+    if (k < 1) {
+      const c = document.createElement('canvas');
+      c.width = w; c.height = h;
+      c.getContext('2d').drawImage(img, 0, 0, w, h);
+      sharp = c;
+    }
     const b = document.createElement('canvas');
     b.width = w; b.height = h;
     const g = b.getContext('2d');
     const rad = Math.max(6, Math.round(Math.min(w, h) * 0.024)); // ≈15.6/750*1000 口径
     g.filter = `blur(${rad}px)`;
-    g.drawImage(img, 0, 0, w, h);
+    g.drawImage(sharp, 0, 0, w, h);
     g.filter = 'none';
-    return { img, blur: b, w, h };
+    return { img: sharp, blur: b, w, h };
   })();
+  // 加载/解码失败（比如图片被删）不把 rejected promise 永久留在缓存里
+  p.catch(() => { if (GLASS.tex.get(src) === p) GLASS.tex.delete(src); });
   GLASS.tex.set(src, p);
+  while (GLASS.tex.size > GLASS_TEX_MAX) {
+    const oldest = GLASS.tex.keys().next().value;
+    if (oldest === src) break;
+    GLASS.tex.delete(oldest);
+  }
   return p;
 }
 
@@ -573,9 +695,11 @@ async function renderGlassCard(card, cardIndex) {
   try { bundle = await glassBundle(src); } catch (e) { return; }
 
   canvas = card.querySelector(':scope > .glass-canvas');
-  if (!canvas || state.glass !== 'liquid') return;
-  rect = card.getBoundingClientRect();
-  const w = card.offsetWidth, h = card.offsetHeight;
+  if (!canvas || state.glass !== 'liquid' || glassDead || !card.isConnected) return;
+  // await 期间可能切了 tab / 改了尺寸，必须重新量（0×0 会让 shader 除零）
+  const w = canvas.clientWidth || card.offsetWidth, h = canvas.clientHeight || card.offsetHeight;
+  if (!w || !h) return;
+  rect = canvas.getBoundingClientRect();
   const dpr = Math.min(2, window.devicePixelRatio || 1);
   const cw = Math.round(w * dpr), ch = Math.round(h * dpr);
   if (canvas.width !== cw || canvas.height !== ch) { canvas.width = cw; canvas.height = ch; }
@@ -633,7 +757,6 @@ async function renderGlassCard(card, cardIndex) {
 }
 
 function applyGlassLayers() {
-  $$('.card > .lens').forEach((el) => el.remove());
   $$('.card').forEach((card) => {
     let canvas = card.querySelector(':scope > .glass-canvas');
     if (state.glass === 'liquid') {
@@ -662,6 +785,7 @@ function renderGlassAll() {
 
 function scheduleGlass() {
   if (GLASS.raf) return;
+  if (state.glass !== 'liquid' || glassDead) return; // 非液态档 / 已回退时别空转 rAF
   GLASS.raf = requestAnimationFrame(() => { GLASS.raf = 0; renderGlassAll(); });
 }
 
@@ -721,17 +845,6 @@ function updateSegmented() {
   requestAnimationFrame(() => $$('.segmented').forEach(setupSegmented));
 }
 
-function bindPointerShine() {
-  document.addEventListener('pointermove', (e) => {
-    const t = e.target;
-    const card = t && t.closest ? t.closest('.card') : null;
-    if (!card) return;
-    const r = card.getBoundingClientRect();
-    card.style.setProperty('--mx', (((e.clientX - r.left) / Math.max(1, r.width)) * 100).toFixed(1) + '%');
-    card.style.setProperty('--my', (((e.clientY - r.top) / Math.max(1, r.height)) * 100).toFixed(1) + '%');
-  }, { passive: true });
-}
-
 // ---------------------------------------------------------------------------
 // File list
 // ---------------------------------------------------------------------------
@@ -739,44 +852,86 @@ function fmtCount(n) { return `${n} 首`; }
 
 function renderFiles() {
   const list = $('#file-list');
+  const batchRow = state.batch ? (() => {
+    const k = document.createElement('div');
+    k.className = 'file-row sel';
+    k.setAttribute('role', 'option');
+    k.setAttribute('aria-selected', 'true');
+    k.innerHTML = `<span class="ms" aria-hidden="true">${ICONS.check}</span><span class="fname">${state.files.length ? `批量：处理文件夹内 ${fmtCount(state.files.length)}` : '批量：文件夹内没有可处理的音频'}</span>`;
+    return k;
+  })() : null;
   if (!state.files.length) {
-    list.innerHTML = `<div class="file-empty"><span class="ms">${ICONS.library_music}</span>还没有音频文件${state.indir ? '' : '，选择或拖入一个文件夹'}</div>`;
+    list.innerHTML = '';
+    if (batchRow) list.appendChild(batchRow);
+    const empty = document.createElement('div');
+    empty.className = 'file-empty';
+    empty.innerHTML = `<span class="ms" aria-hidden="true">${ICONS.library_music}</span>${state.indir ? '文件夹内没有可处理的音频' : '还没有音频文件，选择或拖入一个文件夹'}`;
+    list.appendChild(empty);
     updateRunButton();
     return;
   }
   list.innerHTML = '';
+  if (batchRow) list.appendChild(batchRow);
+  const nameCount = new Map();
+  for (const f of state.files) nameCount.set(f.name, (nameCount.get(f.name) || 0) + 1);
   state.files.forEach((f, i) => {
     const row = document.createElement('div');
     const sel = !state.batch && state.selected === i;
     row.className = 'file-row' + (sel ? ' sel' : '');
+    row.dataset.idx = String(i);
     row.setAttribute('role', 'option');
     row.setAttribute('aria-selected', String(sel));
     row.title = f.path;
-    row.style.setProperty('--ri', i);
+    row.style.setProperty('--ri', Math.min(i, 8)); // 封顶：第 100 行不再等 2.6s 才出现
     const ext = (f.name.split('.').pop() || 'AUDIO').toUpperCase();
-    row.innerHTML = `<span class="ms">${ICONS.library_music}</span><span class="fname">${escapeHtml(f.name)}</span><span class="ftag">${escapeHtml(ext)}</span>` +
-      (sel ? `<span class="fcheck"><span class="ms">${ICONS.check}</span></span>` : '');
-    row.addEventListener('click', () => {
-      if (state.running) { toast('正在运行，完成后再切换文件'); return; }
-      state.selected = i;
-      state.selectedPath = f.path;
-      if (state.batch) { state.batch = false; renderSettingsControls(); }
-      renderFiles();
-      save();
-    });
+    const dup = (nameCount.get(f.name) || 0) > 1;
+    const meta = dup ? `<span class="fmeta">${escapeHtml(parentName(f.path))}</span>` : '';
+    row.innerHTML = `<span class="ms" aria-hidden="true">${ICONS.library_music}</span><span class="fname">${escapeHtml(f.name)}</span>${meta}<span class="ftag">${escapeHtml(ext)}</span>` +
+      `<span class="fcheck"><span class="ms" aria-hidden="true">${ICONS.check}</span></span>`;
+    row.addEventListener('click', () => selectFileRow(i));
     row.tabIndex = 0;
     row.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); row.click(); }
+      if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); selectFileRow(i); return; }
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        const j = i + (e.key === 'ArrowDown' ? 1 : -1);
+        if (j < 0 || j >= state.files.length) return;
+        selectFileRow(j);
+        const next = $(`#file-list .file-row[data-idx="${j}"]`);
+        if (next) next.focus();
+      }
     });
     list.appendChild(row);
   });
-  if (state.batch) {
-    const k = document.createElement('div');
-    k.className = 'file-row sel';
-    k.innerHTML = `<span class="ms">${ICONS.check}</span><span class="fname">批量：处理文件夹内 ${fmtCount(state.files.length)}</span>`;
-    list.prepend(k);
-  }
   updateRunButton();
+}
+
+/** 只切换选中态的 class/aria，不重建整表（不重放行入场动画） */
+function syncFileSelection() {
+  $$('#file-list .file-row[data-idx]').forEach((r) => {
+    const on = !state.batch && Number(r.dataset.idx) === state.selected;
+    r.classList.toggle('sel', on);
+    r.setAttribute('aria-selected', String(on));
+  });
+  updateRunButton();
+}
+
+function selectFileRow(i) {
+  if (state.running) { toast('正在运行，完成后再切换文件'); return; }
+  const f = state.files[i];
+  if (!f) return;
+  const wasBatch = state.batch;
+  state.selected = i;
+  state.selectedPath = f.path;
+  if (wasBatch) {
+    state.batch = false;
+    renderSettingsControls();
+    renderFiles();
+    toast('已退出批量，只处理这一首');
+  } else {
+    syncFileSelection();
+  }
+  save();
 }
 
 function escapeHtml(s) {
@@ -786,44 +941,55 @@ function escapeHtml(s) {
 let _refreshSeq = 0;
 function pickSelectedIndex(files, preferPath) {
   if (!files.length) return null;
-  let idx = preferPath ? files.findIndex(f => f.path === preferPath) : -1;
+  let idx = preferPath ? files.findIndex(f => normPath(f.path) === normPath(preferPath)) : -1;
   if (idx < 0 && state.selected != null && state.selected < files.length) idx = state.selected;
   return idx >= 0 ? idx : 0;
 }
 
+/** 刷新文件列表；返回 false 表示读取失败（调用方可回滚路径） */
 async function refreshFiles(silent = true) {
   const seq = ++_refreshSeq;
   const prefer = state.selectedPath || (state.files[state.selected] && state.files[state.selected].path) || '';
   if (api) {
     let scanned;
     try {
-      const list = await api.listAudio(state.indir || await api.home());
-      if (seq !== _refreshSeq) return; // 过期结果：后面又发起了新刷新，丢掉旧的
-      scanned = list.map(p => ({ path: p, name: p.split(/[\\/]/).pop() }));
+      const res = await api.listAudio(state.indir || await api.home());
+      if (seq !== _refreshSeq) return true; // 过期结果：后面又发起了新刷新，丢掉旧的
+      if (res && res.ok === false) throw new Error(res.error || '无法读取文件夹');
+      const list = Array.isArray(res) ? res : (res && Array.isArray(res.files) ? res.files : []);
+      scanned = list.map(p => ({ path: p, name: baseName(p) }));
     } catch (e) {
-      if (seq !== _refreshSeq) return;
-      scanned = [];
-      toast('读取文件夹失败：' + e.message);
+      if (seq !== _refreshSeq) return true;
+      if (!silent) toast('读取文件夹失败：' + (e && e.message ? e.message : e), 4000);
+      return false; // 保留旧列表与旧 indir，不把读取失败扫成“0 首”
     }
     // 手动 +文件 加入的曲目持久保存；非批量模式 = 目录扫描 + 手动（去重）。批量模式只按文件夹。
     const manual = Array.isArray(state.manualFiles) ? state.manualFiles : [];
     const merged = scanned.slice();
     if (!state.batch) {
+      const seen = new Set(merged.map(f => normPath(f.path)));
       for (const p of manual) {
-        if (!merged.some(f => f.path === p)) merged.push({ path: p, name: p.split(/[\\/]/).pop() });
+        const key = normPath(p);
+        if (!seen.has(key)) { seen.add(key); merged.push({ path: p, name: baseName(p) }); }
       }
     }
     state.files = merged;
     state.selected = pickSelectedIndex(state.files, prefer);
     state.selectedPath = state.selected != null ? state.files[state.selected].path : '';
     renderFiles();
-    if (!silent) toast(`找到 ${state.files.length} 首`);
+    if (!silent) {
+      if (!state.files.length) toast('文件夹内没有可处理的音频');
+      else if (state.batch) toast(`文件夹内 ${state.files.length} 首（批量）`);
+      else toast(`找到 ${state.files.length} 首`);
+    }
+    return true;
   } else {
-    if (seq !== _refreshSeq) return;
+    if (seq !== _refreshSeq) return true;
     state.files = SAMPLE_FILES.slice();
     state.selected = 0;
     state.selectedPath = state.files[0]?.path || '';
     renderFiles();
+    return true;
   }
 }
 
@@ -832,7 +998,8 @@ async function refreshFiles(silent = true) {
 // ---------------------------------------------------------------------------
 function canStart() {
   if (state.running) return true;
-  if (state.batch) return !!state.indir;
+  if (state._ipcBroken) return false;
+  if (state.batch) return !!state.indir && state.files.length > 0;
   if (!state.files.length) return false;
   return state.selected != null && state.selected < state.files.length;
 }
@@ -845,21 +1012,23 @@ function setStatus(text, kind = '') {
 function updateRunButton() {
   const btn = $('#btn-run');
   const ok = canStart();
-  btn.disabled = !ok;
   if (state.running) {
+    btn.disabled = !!state._cancelling;
     btn.classList.add('running');
-    btn.innerHTML = `<span class="ms">${ICONS.stop}</span><span id="run-label">停止（取消当前任务）</span>`;
-  } else {
-    btn.classList.remove('running');
-    btn.innerHTML = `<span class="ms">${ICONS.play_arrow}</span><span id="run-label">开始重混 → 5.1</span>`;
-    const sel = state.batch ? null : state.files[state.selected];
-    const modeName = state.mode === 'fast' ? '快速 STFT' : '自动分离 Demucs';
-    if (state.batch && !state.indir) setStatus('批量模式：先选择一个音乐文件夹。', '');
-    else if (!state.files.length) setStatus('选择一首歌，然后开始。', '');
-    else if (state.batch) setStatus(`文件夹内 ${state.files.length} 首（批量）· ${modeName}`, '');
-    else if (sel) setStatus(`已选：${sel.name} · ${modeName}`, '');
-    else setStatus('选择一首歌，然后开始。', '');
+    btn.innerHTML = `<span class="ms" aria-hidden="true">${ICONS.stop}</span><span id="run-label">${state._cancelling ? '正在取消…' : '停止（取消当前任务）'}</span>`;
+    return;
   }
+  btn.disabled = !ok;
+  btn.classList.remove('running');
+  btn.innerHTML = `<span class="ms" aria-hidden="true">${ICONS.play_arrow}</span><span id="run-label">开始重混 → 5.1</span>`;
+  const sel = state.batch ? null : state.files[state.selected];
+  const modeName = state.mode === 'fast' ? '快速 STFT' : '自动分离 Demucs';
+  if (state._ipcBroken) setStatus('窗口接口未就绪（window.upmix 缺失），无法运行。', 'err');
+  else if (state.batch && !state.indir) setStatus('批量模式：先选择一个音乐文件夹。', '');
+  else if (!state.files.length) setStatus(state.indir ? '文件夹内没有可处理的音频。' : '选择一首歌，然后开始。', '');
+  else if (state.batch) setStatus(`文件夹内 ${state.files.length} 首（批量）· ${modeName}`, '');
+  else if (sel) setStatus(`已选：${sel.name} · ${modeName}`, '');
+  else setStatus('选择一首歌，然后开始。', '');
 }
 
 function collectOptions() {
@@ -878,36 +1047,70 @@ function collectOptions() {
   };
 }
 
+/** 清掉进度条所有残留状态：隐藏、去 indeterminate、fill 宽度归零 */
+function resetProgress() {
+  const prog = $('#progress');
+  if (!prog) return;
+  prog.hidden = true;
+  prog.classList.remove('indeterminate');
+  const fill = prog.querySelector('#progress-fill');
+  if (fill) fill.style.width = '0%';
+}
+
+function startProgress() {
+  if (state._hideTimer) { clearTimeout(state._hideTimer); state._hideTimer = null; }
+  resetProgress();
+  const prog = $('#progress');
+  prog.hidden = false;
+  prog.classList.add('indeterminate');
+}
+
 async function startRun() {
   if (state.running) {
-    if (api) { await api.cancelUpmix(); }
-    else { simulateStop(); }
+    // 双击防抖：刚启动的几百毫秒内第二次点击不能当“取消”把任务杀掉
+    if (Date.now() - (state._startedAt || 0) < 600) return;
+    if (state._cancelling) return;
+    if (api) {
+      try {
+        const r = await api.cancelUpmix();
+        if (!r || !r.ok) { toast('当前没有可取消的任务'); return; }
+        state._cancelling = true;
+        setStatus('正在取消…', 'run');
+        updateRunButton();
+      } catch (e) { toast('取消失败：' + (e.message || e)); }
+    } else {
+      simulateStop();
+    }
     return;
   }
   if (!canStart()) return;
   state.running = true;
-  clearTimeout(state._hideTimer);
+  state._cancelling = false;
+  state._startedAt = Date.now();
+  state._runId = (state._runId || 0) + 1;
+  const runId = state._runId;
   state._lastOut = null;
   state._lastLine = null;
   state._batch = null;
+  startProgress();
   updateRunButton();
-  const prog = $('#progress');
-  prog.hidden = false;
-  prog.classList.add('indeterminate');
   setStatus('准备中…', 'run');
   if (!api) { simulateRun(); return; }
   try {
     const res = await api.runUpmix(collectOptions());
+    if (runId !== state._runId) return;
     if (res && res.error) {
       state.running = false;
-      prog.hidden = true;
-      prog.classList.remove('indeterminate');
+      state._cancelling = false;
+      resetProgress();
       updateRunButton();
       setStatus('失败：' + res.error, 'err');
     }
   } catch (e) {
+    if (runId !== state._runId) return;
     state.running = false;
-    prog.hidden = true;
+    state._cancelling = false;
+    resetProgress();
     updateRunButton();
     setStatus('失败：' + (e.message || e), 'err');
   }
@@ -928,10 +1131,12 @@ function simulateRun() {
       state.running = false;
       const prog = $('#progress');
       prog.classList.remove('indeterminate');
-      prog.querySelector('#progress-fill').style.width = '100%';
+      const fill = prog.querySelector('#progress-fill');
+      if (fill) fill.style.width = '100%';
       updateRunButton();
       setStatus(text, 'ok');
-      setTimeout(() => { prog.hidden = true; prog.querySelector('#progress-fill').style.width = '0%'; }, 1400);
+      if (state._hideTimer) clearTimeout(state._hideTimer);
+      state._hideTimer = setTimeout(() => { if (state.running) return; resetProgress(); }, 1400);
     } else {
       setStatus(text, 'run');
     }
@@ -939,20 +1144,28 @@ function simulateRun() {
 }
 function simulateStop() {
   simTimers.forEach(clearTimeout); simTimers = [];
+  if (state._hideTimer) { clearTimeout(state._hideTimer); state._hideTimer = null; }
   state.running = false;
-  const prog = $('#progress');
-  prog.hidden = true; prog.classList.remove('indeterminate');
-  prog.querySelector('#progress-fill').style.width = '0%';
+  state._cancelling = false;
+  resetProgress();
   updateRunButton();
   setStatus('已取消。', '');
 }
 
+let _runEventsBound = false;
 function bindRunEvents() {
-  if (!api) return;
+  if (!api || _runEventsBound) return;
+  if (typeof api.onUpmixEvent !== 'function') {
+    state._ipcBroken = true;
+    updateRunButton();
+    setStatus('窗口接口不完整（preload 版本不匹配），无法运行。', 'err');
+    return;
+  }
+  _runEventsBound = true;
   api.onUpmixEvent((ev) => {
     if (!ev) return;
     if (ev.type === 'started') {
-      setStatus('运行中…', 'run');
+      if (state.running && !state._cancelling) setStatus('运行中…', 'run');
     } else if (ev.type === 'line') {
       const t = String(ev.text || '').trim();
       const outM = t.match(/^\s*->\s+(.+?)\s+\(\d+ ch,\s*\d+ Hz,\s*\d+-bit\)/);
@@ -967,27 +1180,32 @@ function bindRunEvents() {
           const prog = $('#progress');
           if (typeof p.progress === 'number') {
             prog.classList.remove('indeterminate');
-            $('#progress-fill').style.width = Math.round(Math.max(0, Math.min(1, p.progress)) * 100) + '%';
+            const fill = prog.querySelector('#progress-fill');
+            if (fill) fill.style.width = Math.round(Math.max(0, Math.min(1, p.progress)) * 100) + '%';
           } else {
             prog.classList.add('indeterminate');
           }
-          if (p.stage) setStatus(String(p.stage), 'run');
+          if (p.stage && !state._cancelling) setStatus(String(p.stage), 'run');
         } catch (e) { /* malformed line: ignore */ }
       } else if (t) {
         setStatus(t.length > 120 ? t.slice(0, 120) + '…' : t, 'run');
       }
     } else if (ev.type === 'done') {
+      if (!state.running) return; // 已收尾/失败/取消：忽略迟到或重复的 done，别覆盖真实错误
       state.running = false;
+      state._cancelling = false;
+      if (state._hideTimer) { clearTimeout(state._hideTimer); state._hideTimer = null; }
       const prog = $('#progress');
+      const fill = prog.querySelector('#progress-fill');
       prog.classList.remove('indeterminate');
       updateRunButton();
-      if (ev.cancelled || ev.signal) {
+      if (ev.cancelled) {
         state._lastOut = null;
-        prog.hidden = true;
-        prog.querySelector('#progress-fill').style.width = '0%';
+        state._batch = null;
+        resetProgress();
         setStatus('已取消。', '');
       } else if (ev.code === 0) {
-        prog.querySelector('#progress-fill').style.width = '100%';
+        if (fill) fill.style.width = '100%';
         const out = state._lastOut;
         const batch = state._batch;
         state._lastOut = null;
@@ -997,18 +1215,18 @@ function bindRunEvents() {
         } else {
           setStatus(out ? `完成：${out}` : (ev.message || '完成。'), 'ok');
         }
-        state._hideTimer = setTimeout(() => {
-          if (state.running) return;
-          prog.hidden = true; prog.querySelector('#progress-fill').style.width = '0%';
-        }, 1500);
+        state._hideTimer = setTimeout(() => { if (state.running) return; resetProgress(); }, 1500);
       } else {
-        prog.hidden = true;
+        resetProgress(); // 失败也清 indeterminate 和 fill 宽度，避免下次沿用上次的宽度
         const msg = ev.message || state._lastLine || `upmix-core 退出码 ${ev.code}`;
         setStatus('失败：' + msg + ' · 详细日志见设置 → 诊断日志', 'err');
       }
     } else if (ev.type === 'error') {
+      if (!state.running) return;
       state.running = false;
-      $('#progress').hidden = true;
+      state._cancelling = false;
+      if (state._hideTimer) { clearTimeout(state._hideTimer); state._hideTimer = null; }
+      resetProgress();
       updateRunButton();
       setStatus('失败：' + (ev.message || state._lastLine || '未知错误') + ' · 详细日志见设置 → 诊断日志', 'err');
     }
@@ -1021,7 +1239,11 @@ function bindRunEvents() {
 function setMode(mode) {
   if (state.running) { toast('正在运行，完成后再切换模式'); return; }
   state.mode = mode;
-  $$('#seg-mode button').forEach(b => b.classList.toggle('on', b.dataset.mode === mode));
+  $$('#seg-mode button').forEach(b => {
+    const on = b.dataset.mode === mode;
+    b.classList.toggle('on', on);
+    b.setAttribute('aria-selected', String(on));
+  });
   $('#params-fast').hidden = mode !== 'fast';
   $('#params-auto').hidden = mode !== 'auto';
   $('#mode-hint').textContent = mode === 'fast'
@@ -1071,7 +1293,7 @@ function bindSwitches() {
       },
     },
     'sw-keep-stems': { get: () => state.keepStems, set: v => { state.keepStems = v; } },
-    'sw-monet': { get: () => state.monet, set: v => { state.monet = v; applyTheme(); } },
+    'sw-monet': { get: () => state.monet, set: v => { state.monet = v; applyTheme(); renderSettingsControls(); } },
     'sw-reduce': { get: () => state.reduceMotion, set: v => { state.reduceMotion = v; applyTheme(); } },
   };
   Object.entries(toggles).forEach(([id, t]) => {
@@ -1094,15 +1316,23 @@ function bindSwitches() {
 // ---------------------------------------------------------------------------
 // Settings UI rendering
 // ---------------------------------------------------------------------------
+function rememberThemeFamily() {
+  if (DARK_THEMES.has(state.theme)) state.lastDark = state.theme;
+  else state.lastLight = state.theme;
+}
+
 function renderThemeGrid() {
   const grid = $('#theme-grid');
   grid.innerHTML = '';
   THEMES.forEach(t => {
     const b = document.createElement('button');
+    b.type = 'button';
     b.className = 'theme-tile' + (state.theme === t.id ? ' on' : '');
+    b.setAttribute('aria-pressed', String(state.theme === t.id));
     b.innerHTML = `<div class="sw" style="background:linear-gradient(135deg, ${t.sw[0]} 0%, ${t.sw[1]} 55%, ${t.sw[2]} 100%)"></div><div class="nm">${t.name}</div>`;
     b.addEventListener('click', () => {
       state.theme = t.id;
+      rememberThemeFamily();
       applyTheme();
       renderThemeGrid();
       save();
@@ -1111,34 +1341,75 @@ function renderThemeGrid() {
   });
 }
 
+function renderOutdirLabel() {
+  const b = $('#btn-outdir');
+  if (!b) return;
+  const fmt = String(state.format || 'flac').toUpperCase();
+  b.textContent = state.outdir ? `输出：${baseName(state.outdir) || state.outdir} · ${fmt}` : `输出：源文件旁 · ${fmt}`;
+  b.title = (state.outdir || '与源文件同目录') + ` · 输出格式 ${fmt}`;
+}
+
 function renderSettingsControls() {
-  // glass
-  $$('#seg-glass button').forEach(b => b.classList.toggle('on', b.dataset.glass === state.glass));
-  // monet sources
+  // glass / mode 分段：class + aria-selected
+  $$('#seg-glass button').forEach(b => {
+    const on = b.dataset.glass === state.glass;
+    b.classList.toggle('on', on);
+    b.setAttribute('aria-selected', String(on));
+  });
+  $$('#seg-mode button').forEach(b => {
+    const on = b.dataset.mode === state.mode;
+    b.classList.toggle('on', on);
+    b.setAttribute('aria-selected', String(on));
+  });
+  // monet sources：Monet 关闭时禁用并给出原因
+  const monetOff = !state.monet;
   $$('#monet-sources button').forEach(b => {
     const on = b.dataset.src === 'wallpaper' ? state.monetWallpaper : state.monetCards;
     b.classList.toggle('on', on);
+    b.setAttribute('aria-pressed', String(!!on));
+    b.disabled = monetOff;
+    b.title = monetOff ? '先开启「莫奈取色」' : '';
   });
-  $('#sw-monet').classList.toggle('on', state.monet);
-  $('#sw-reduce').classList.toggle('on', state.reduceMotion);
-  $('#sw-batch').classList.toggle('on', state.batch);
-  $('#sw-keep-stems').classList.toggle('on', state.keepStems);
+  const ms = $('#monet-sources'); if (ms) ms.setAttribute('aria-disabled', String(monetOff));
+  // switches：class + aria-checked
+  const switchState = { 'sw-monet': state.monet, 'sw-reduce': state.reduceMotion, 'sw-batch': state.batch, 'sw-keep-stems': state.keepStems };
+  for (const [id, on] of Object.entries(switchState)) {
+    const el = document.getElementById(id);
+    if (el) { el.classList.toggle('on', !!on); el.setAttribute('aria-checked', String(!!on)); }
+  }
   // speed
-  $$('#seg-speed button').forEach(b => b.classList.toggle('on', Number(b.dataset.speed) === state.speed));
+  $$('#seg-speed button').forEach(b => {
+    const on = Number(b.dataset.speed) === state.speed;
+    b.classList.toggle('on', on);
+    b.setAttribute('aria-pressed', String(on));
+  });
   // format
-  $$('#seg-format button').forEach(b => b.classList.toggle('on', b.dataset.fmt === state.format));
-  // alpha
+  $$('#seg-format button').forEach(b => {
+    const on = b.dataset.fmt === state.format;
+    b.classList.toggle('on', on);
+    b.setAttribute('aria-pressed', String(on));
+  });
+  // alpha（无玻璃档卡片是实色，透明度不生效 → 禁用并说明）
   const rng = $('#rng-alpha');
   if (rng) {
+    const disabled = state.glass === 'none';
     rng.value = state.cardAlpha;
     rng.style.setProperty('--fill', `${((state.cardAlpha - 40) / 60) * 100}%`);
+    rng.disabled = disabled;
+    rng.title = disabled ? '无玻璃档卡片为不透明实色，透明度不生效'
+      : (state.glass === 'liquid' ? '影响液态玻璃表面着色与底栏透明度' : '影响磨砂卡片与底栏透明度');
     $('#val-alpha').textContent = `${state.cardAlpha}%`;
   }
   // fields
   const indir = $('#indir'); if (indir && document.activeElement !== indir) indir.value = state.indir;
   const outdir = $('#outdir'); if (outdir && document.activeElement !== outdir) outdir.value = state.outdir;
+  renderOutdirLabel();
   // win chips
-  $$('#chips-win button').forEach(b => b.classList.toggle('on', Number(b.dataset.win) === state.fast.win));
+  $$('#chips-win button').forEach(b => {
+    const on = Number(b.dataset.win) === state.fast.win;
+    b.classList.toggle('on', on);
+    b.setAttribute('aria-pressed', String(on));
+  });
   updateSegmented();
 }
 
@@ -1148,6 +1419,7 @@ function bindSettings() {
     applyTheme(); applyCardImages(); renderSettingsControls(); save();
   }));
   $$('#monet-sources button').forEach(b => b.addEventListener('click', () => {
+    if (!state.monet) { toast('先开启「莫奈取色」，再选择取色来源'); return; }
     if (b.dataset.src === 'wallpaper') state.monetWallpaper = !state.monetWallpaper;
     else state.monetCards = !state.monetCards;
     applyTheme(); renderSettingsControls(); save();
@@ -1157,7 +1429,8 @@ function bindSettings() {
     state.cardAlpha = Number(alpha.value);
     alpha.style.setProperty('--fill', `${((state.cardAlpha - 40) / 60) * 100}%`);
     $('#val-alpha').textContent = `${state.cardAlpha}%`;
-    applyTheme();
+    applyTransparency();
+    scheduleGlass();
   });
   alpha.addEventListener('change', save);
   $$('#seg-speed button').forEach(b => b.addEventListener('click', () => {
@@ -1170,18 +1443,30 @@ function bindSettings() {
   }));
   // quick theme toggle
   $('#btn-quick-theme').addEventListener('click', () => {
-    state.theme = DARK_THEMES.has(state.theme) ? 'plain' : 'ink';
+    state.theme = DARK_THEMES.has(state.theme) ? (state.lastLight || 'plain') : (state.lastDark || 'ink');
+    rememberThemeFamily();
     applyTheme(); renderThemeGrid(); renderSettingsControls(); save();
   });
   // fields
-  $('#indir').addEventListener('change', (e) => {
+  $('#indir').addEventListener('change', async (e) => {
     if (state.running) { toast('正在运行，完成后再改文件夹'); e.target.value = state.indir; return; }
-    state.indir = e.target.value.trim();
-    refreshFiles(false);
+    const prev = state.indir;
+    const next = e.target.value.trim();
+    state.indir = next;
+    // 清空音源文件夹时同时关闭批量，避免 batch=true 配空 indir 被重启回填成 home 后批量指向 home
+    if (!next && state.batch) { state.batch = false; renderSettingsControls(); }
+    renderSettingsControls();
+    const ok = await refreshFiles(false);
+    if (!ok && state.indir === next) {
+      state.indir = prev;
+      renderSettingsControls();
+      const f = $('#indir'); if (f) f.value = prev;
+      toast('路径无效，已保留原文件夹');
+    }
     save();
   });
   $('#indir').addEventListener('keydown', (e) => { if (e.key === 'Enter') e.target.blur(); });
-  $('#outdir').addEventListener('change', (e) => { state.outdir = e.target.value.trim(); $('#btn-outdir').textContent = state.outdir ? `输出：${state.outdir.split('/').pop() || state.outdir}` : '输出：源文件旁'; save(); });
+  $('#outdir').addEventListener('change', (e) => { state.outdir = e.target.value.trim(); renderOutdirLabel(); save(); });
   $('#btn-pick-folder').addEventListener('click', pickFolder);
   $('#btn-pick-files').addEventListener('click', pickFiles);
   $('#btn-pick-outdir').addEventListener('click', pickOutFolder);
@@ -1199,6 +1484,7 @@ function bindSettings() {
     state.fast = { ...DEFAULTS.fast };
     state.auto = { ...DEFAULTS.auto };
     syncAllParams();
+    renderSettingsControls();
     save();
     toast('参数已恢复默认');
   });
@@ -1248,9 +1534,16 @@ async function pickFolder() {
   }
   const p = await api.pickFolder();
   if (!p) return;
+  const prev = state.indir;
   state.indir = p;
   renderSettingsControls();
-  await refreshFiles();
+  const ok = await refreshFiles(false);
+  if (!ok) {
+    state.indir = prev;
+    renderSettingsControls();
+    toast('这个文件夹不可读，已保留原文件夹');
+    return;
+  }
   save();
 }
 
@@ -1258,36 +1551,47 @@ async function pickFiles() {
   if (state.running) { toast('正在运行，完成后再添加文件'); return; }
   if (!api) { toast('预览模式无法选择文件'); return; }
   try {
-    const paths = await api.pickFiles();
-    if (!paths || !paths.length) return;
+    const raw = await api.pickFiles();
+    const list = Array.isArray(raw) ? raw : [];
+    const paths = list.filter(isAudioPath);
+    const ignored = list.length - paths.length;
+    if (!paths.length) { toast(ignored ? `已忽略 ${ignored} 个非音频文件` : '没有选择文件'); return; }
+    const wasBatch = state.batch;
     let added = 0;
+    const manual = Array.isArray(state.manualFiles) ? state.manualFiles : (state.manualFiles = []);
+    const known = new Set([...state.files.map(f => normPath(f.path)), ...manual.map(normPath)]);
     for (const p of paths) {
-      if (!state.files.some((f) => f.path === p)) {
-        state.files.push({ path: p, name: p.split(/[\\/]/).pop() });
-        if (!Array.isArray(state.manualFiles)) state.manualFiles = [];
-        if (!state.manualFiles.includes(p)) state.manualFiles.push(p);
-        state.selectedPath = p;
-        added++;
-      }
+      const key = normPath(p);
+      if (known.has(key)) continue;
+      known.add(key);
+      state.files.push({ path: p, name: baseName(p) });
+      manual.push(p);
+      state.selectedPath = p;
+      added++;
     }
-    if (state.selected == null && state.files.length) state.selected = 0;
+    const idx = state.files.findIndex(f => normPath(f.path) === normPath(state.selectedPath));
+    if (idx >= 0) state.selected = idx;
+    else if (state.selected == null && state.files.length) state.selected = 0;
     // 批量按整个文件夹处理；手动加的文件属于单曲选择模式
     if (state.batch) { state.batch = false; renderSettingsControls(); }
     renderFiles();
     save();
-    toast(added ? `已加入 ${added} 首` : '这些文件已经在列表里');
+    const notes = [added ? `已加入 ${added} 首` : '这些文件已经在列表里'];
+    if (ignored) notes.push(`已忽略 ${ignored} 个非音频文件`);
+    if (wasBatch) notes.push('已退出批量');
+    toast(notes.join('，'));
   } catch (e) {
     toast('选择失败：' + (e.message || e));
   }
 }
 
 async function pickOutFolder() {
+  if (state.running) { toast('正在运行，完成后再改输出目录'); return; }
   if (!api) { toast('预览模式无文件夹选择'); return; }
   const p = await api.pickFolder();
   if (!p) return;
   state.outdir = p;
   renderSettingsControls();
-  $('#btn-outdir').textContent = `输出：${p.split('/').pop() || p}`;
   save();
 }
 
@@ -1295,34 +1599,39 @@ function chooseImage(kind) {
   const picker = $('#file-picker');
   picker.value = '';
   picker.onchange = async () => {
-    const f = picker.files && picker.files[0];
-    if (!f) return;
-    const dataUrl = await new Promise((res, rej) => {
-      const fr = new FileReader();
-      fr.onload = () => res(fr.result);
-      fr.onerror = () => rej(new Error('读取失败'));
-      fr.readAsDataURL(f);
-    });
-    await setImage(kind, dataUrl, f.name);
+    try {
+      const f = picker.files && picker.files[0];
+      if (!f) return;
+      const dataUrl = await new Promise((res, rej) => {
+        const fr = new FileReader();
+        fr.onload = () => res(fr.result);
+        fr.onerror = () => rej(new Error('读取失败'));
+        fr.readAsDataURL(f);
+      });
+      await setImage(kind, dataUrl, f.name);
+    } catch (e) {
+      toast('读取图片失败：' + (e.message || e));
+    }
   };
   picker.click();
 }
 
 async function setImage(kind, dataUrl, name) {
   const info = await analyzeImage(dataUrl);
+  if (!info) { toast('图片无法解码或格式不支持'); return; } // 解码失败别写入壁纸（会变空白）
   if (kind === 'wallpaper') {
     state.images.wallpaper = dataUrl;
     state.wallpaperPath = name || '';
-    state.seeds.wallpaper = info?.seed || null;
-    state.sizes.wallpaper = info ? { w: info.w, h: info.h } : null;
+    state.seeds.wallpaper = info.seed || null;
+    state.sizes.wallpaper = { w: info.w, h: info.h };
     state.savedImages.wallpaper = await compressImage(dataUrl);
     applyWallpaper();
   } else {
     const i = Number(kind);
     state.images.cards[i] = dataUrl;
     state.cardPaths[i] = name || '';
-    state.seeds.cards[i] = info?.seed || null;
-    state.sizes.cards[i] = info ? { w: info.w, h: info.h } : null;
+    state.seeds.cards[i] = info.seed || null;
+    state.sizes.cards[i] = { w: info.w, h: info.h };
     state.savedImages.cards[i] = await compressImage(dataUrl);
     updateThumb(i, dataUrl);
     applyCardImages();
@@ -1351,11 +1660,25 @@ function clearImage(kind) {
 // Tabs
 // ---------------------------------------------------------------------------
 function switchTab(tab) {
+  if (!['mix', 'tutorial', 'settings'].includes(tab)) tab = 'mix';
+  const views = $('.views');
+  if (!state._scrollMemo) state._scrollMemo = {};
+  if (state.tab) state._scrollMemo[state.tab] = views ? views.scrollTop : 0;
   state.tab = tab;
   $$('.view').forEach(v => v.classList.toggle('is-active', v.id === `view-${tab}`));
-  $$('.dock-item').forEach(b => b.classList.toggle('is-active', b.dataset.tab === tab));
+  $$('.dock-item').forEach(b => {
+    const on = b.dataset.tab === tab;
+    b.classList.toggle('is-active', on);
+    b.setAttribute('aria-current', on ? 'page' : 'false');
+  });
   $$('.view').forEach(v => { if (v.id === `view-${tab}`) { v.style.animation = 'none'; void v.offsetWidth; v.style.animation = ''; } });
-  $('.views').scrollTop = 0;
+  if (views) {
+    // 切页的滚动位置恢复不能走 smooth（否则新页先出现在旧位置再滑回顶部）
+    const prev = views.style.scrollBehavior;
+    views.style.scrollBehavior = 'auto';
+    views.scrollTop = state._scrollMemo[tab] || 0;
+    views.style.scrollBehavior = prev;
+  }
   moveDockIndicator();
   updateSegmented();
   scheduleGlass();
@@ -1375,46 +1698,115 @@ function moveDockIndicator() {
 // Save / load
 // ---------------------------------------------------------------------------
 function snapshot() {
-  const {
-    files, running, images, sizes, seeds, seedHex,
-    defaultWall, _lastOut, _wallKey, _wallUrl, // 运行时缓存/大字符串，不入 settings.json
-    ...persist
-  } = state;
-  return persist;
+  // 白名单：只序列化 DEFAULTS 里声明的字段；运行态缓存（_*、files、images…）一律不进 settings.json
+  const out = {};
+  for (const k of Object.keys(DEFAULTS)) {
+    if (k in state) out[k] = state[k];
+  }
+  return structuredClone(out);
+}
+
+let saveFailAt = 0;
+function reportSaveFailure(err) {
+  const now = Date.now();
+  if (now - saveFailAt < 5000) return;
+  saveFailAt = now;
+  toast('设置保存失败：' + (err || '未知原因') + '（请检查磁盘空间或权限）', 5000);
+}
+
+async function flushSave() {
+  if (!api) return;
+  try {
+    const r = await api.saveSettings(snapshot());
+    if (r && r.ok === false) reportSaveFailure(r.error);
+  } catch (e) {
+    reportSaveFailure(e && e.message ? e.message : String(e));
+  }
 }
 
 function save() {
   clearTimeout(saveTimer);
-  saveTimer = setTimeout(async () => {
-    if (!api) return;
-    try { await api.saveSettings(snapshot()); } catch (e) { /* ignore */ }
-  }, 300);
+  saveTimer = setTimeout(() => { saveTimer = null; flushSave(); }, 300);
+}
+
+function numOr(v, fb, lo, hi) {
+  const n = Number(v);
+  return Number.isFinite(n) ? Math.min(hi, Math.max(lo, n)) : fb;
+}
+
+/** 逐字段校验 + 深合并；任何非法字段回退默认值（settings.json 手改坏/旧版都能启动） */
+function normalizeSettings(raw) {
+  const out = structuredClone(DEFAULTS);
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  const str = (v, fb) => (typeof v === 'string' ? v : fb);
+  const bool = (v, fb) => (typeof v === 'boolean' ? v : fb);
+  if (THEMES.some(t => t.id === raw.theme)) out.theme = raw.theme;
+  if (['none', 'frosted', 'liquid'].includes(raw.glass)) out.glass = raw.glass;
+  if (['fast', 'auto'].includes(raw.mode)) out.mode = raw.mode;
+  if (['flac', 'wav'].includes(raw.format)) out.format = raw.format;
+  if (['mix', 'tutorial', 'settings'].includes(raw.tab)) out.tab = raw.tab;
+  if (THEMES.some(t => t.id === raw.lastLight) && !DARK_THEMES.has(raw.lastLight)) out.lastLight = raw.lastLight;
+  if (DARK_THEMES.has(raw.lastDark)) out.lastDark = raw.lastDark;
+  out.monet = bool(raw.monet, out.monet);
+  out.monetWallpaper = bool(raw.monetWallpaper, out.monetWallpaper);
+  out.monetCards = bool(raw.monetCards, out.monetCards);
+  out.reduceMotion = bool(raw.reduceMotion, out.reduceMotion);
+  out.batch = bool(raw.batch, out.batch);
+  out.keepStems = bool(raw.keepStems, out.keepStems);
+  out.cardAlpha = numOr(raw.cardAlpha, out.cardAlpha, 40, 100);
+  out.speed = [0.5, 1, 1.5].includes(raw.speed) ? raw.speed : out.speed;
+  out.selected = Number.isInteger(raw.selected) && raw.selected >= 0 ? raw.selected : out.selected;
+  out.indir = str(raw.indir, out.indir);
+  out.outdir = str(raw.outdir, out.outdir);
+  out.selectedPath = str(raw.selectedPath, out.selectedPath);
+  out.wallpaperPath = str(raw.wallpaperPath, out.wallpaperPath);
+  out.manualFiles = Array.isArray(raw.manualFiles) ? raw.manualFiles.filter(p => typeof p === 'string') : [];
+  out.cardPaths = Array.isArray(raw.cardPaths) && raw.cardPaths.length === 4
+    ? raw.cardPaths.map(p => (typeof p === 'string' ? p : ''))
+    : ['', '', '', ''];
+  const f = raw.fast && typeof raw.fast === 'object' && !Array.isArray(raw.fast) ? raw.fast : {};
+  out.fast = {
+    lfeGain: numOr(f.lfeGain, DEFAULTS.fast.lfeGain, -18, 6),
+    surGain: numOr(f.surGain, DEFAULTS.fast.surGain, -18, 6),
+    surDelay: numOr(f.surDelay, DEFAULTS.fast.surDelay, 0, 40),
+    vocal: numOr(f.vocal, DEFAULTS.fast.vocal, 0, 9),
+    win: [1024, 2048, 4096, 8192].includes(Number(f.win)) ? Number(f.win) : DEFAULTS.fast.win,
+  };
+  const a = raw.auto && typeof raw.auto === 'object' && !Array.isArray(raw.auto) ? raw.auto : {};
+  out.auto = {
+    vocalCenter: numOr(a.vocalCenter, DEFAULTS.auto.vocalCenter, 0, 1.5),
+    vocalWidth: numOr(a.vocalWidth, DEFAULTS.auto.vocalWidth, 0, 0.8),
+    drumCenter: numOr(a.drumCenter, DEFAULTS.auto.drumCenter, 0, 0.8),
+    otherSurround: numOr(a.otherSurround, DEFAULTS.auto.otherSurround, 0, 1.5),
+    lfeGain: numOr(a.lfeGain, DEFAULTS.auto.lfeGain, -18, 6),
+    lfeHz: numOr(a.lfeHz, DEFAULTS.auto.lfeHz, 60, 250),
+  };
+  const si = raw.savedImages && typeof raw.savedImages === 'object' && !Array.isArray(raw.savedImages) ? raw.savedImages : {};
+  out.savedImages = {
+    wallpaper: typeof si.wallpaper === 'string' ? si.wallpaper : '',
+    cards: Array.isArray(si.cards) && si.cards.length === 4 ? si.cards.map(c => (typeof c === 'string' ? c : '')) : ['', '', '', ''],
+  };
+  return out;
 }
 
 async function loadSettings() {
   const q = new URLSearchParams(location.search);
+  // 打包内壳缺 preload：保持默认状态，由 init 显示阻塞错误，绝不降级成 mock 假成功
+  if (isAppShell && !api) return;
   if (api) {
-    try {
-      const s = await api.loadSettings();
-      if (s && typeof s === 'object') {
-        Object.assign(state, structuredClone(DEFAULTS), s);
-        // 手改坏/旧版 settings 的兜底校验
-        if (!THEMES.some(t => t.id === state.theme)) state.theme = DEFAULTS.theme;
-        if (!['none', 'frosted', 'liquid'].includes(state.glass)) state.glass = DEFAULTS.glass;
-        if (!['fast', 'auto'].includes(state.mode)) state.mode = DEFAULTS.mode;
-        if (!['flac', 'wav'].includes(state.format)) state.format = DEFAULTS.format;
-        state.fast = { ...DEFAULTS.fast, ...(s.fast && typeof s.fast === 'object' ? s.fast : {}) };
-        state.auto = { ...DEFAULTS.auto, ...(s.auto && typeof s.auto === 'object' ? s.auto : {}) };
-        state.savedImages = { wallpaper: '', cards: ['', '', '', ''], ...(s.savedImages && typeof s.savedImages === 'object' ? s.savedImages : {}) };
-        if (!Array.isArray(state.savedImages.cards) || state.savedImages.cards.length !== 4) state.savedImages.cards = ['', '', '', ''];
-        if (!Array.isArray(state.cardPaths) || state.cardPaths.length !== 4) state.cardPaths = ['', '', '', ''];
-        state.seeds = { wallpaper: null, cards: [null, null, null, null] };
-        state.sizes = { wallpaper: null, cards: [null, null, null, null] };
-        if (!Array.isArray(state.manualFiles)) state.manualFiles = [];
-        if (typeof state.selectedPath !== 'string') state.selectedPath = '';
-      }
-      if (!state.indir) state.indir = await api.home();
-    } catch (e) { /* defaults */ }
+    let raw = null;
+    try { raw = await api.loadSettings(); } catch (e) { raw = null; }
+    const loadedFromDisk = !!(raw && typeof raw === 'object' && !Array.isArray(raw));
+    Object.assign(state, normalizeSettings(raw));
+    state.seeds = { wallpaper: null, cards: [null, null, null, null] };
+    state.sizes = { wallpaper: null, cards: [null, null, null, null] };
+    // 仅首次启动（无 settings，或旧版没存过 indir 字段）才回填 home；用户显式清空则保持为空
+    const hadIndirField = loadedFromDisk && Object.prototype.hasOwnProperty.call(raw, 'indir');
+    if (!hadIndirField) {
+      try { state.indir = await api.home(); } catch (e) { state.indir = ''; }
+    }
+    // 空 indir 不保留批量状态（避免 batch=true 配空目录，重启后被 home 回填成批量指向 home）
+    if (!state.indir) state.batch = false;
     // restore images from paths
     if (state.wallpaperPath) {
       try {
@@ -1460,19 +1852,56 @@ async function loadSettings() {
         state.sizes.cards[i] = info ? { w: info.w, h: info.h } : null;
       } catch (e) { /* ignore */ }
     }
-    try { state.files = (await api.listAudio(state.indir)).map(p => ({ path: p, name: p.split(/[\\/]/).pop() })); } catch (e) { state.files = []; }
+    // 路径失效且没有 savedImages 兜底：清掉死路径，别反复保存一个读不出来的路径
+    let stale = false;
+    if (state.wallpaperPath && !state.images.wallpaper) {
+      state.wallpaperPath = ''; state.seeds.wallpaper = null; state.sizes.wallpaper = null; stale = true;
+    }
+    for (let i = 0; i < 4; i++) {
+      if (state.cardPaths[i] && !state.images.cards[i]) {
+        state.cardPaths[i] = ''; state.seeds.cards[i] = null; state.sizes.cards[i] = null; stale = true;
+      }
+    }
+    if (stale) { save(); toast('部分图片已失效或无法读取，请重新选择', 3200); }
+    // 扫描文件（main 新返回 {ok, files|error}；兼容旧数组返回）
+    if (state.indir) {
+      try {
+        const res = await api.listAudio(state.indir);
+        if (res && res.ok === false) {
+          state.files = [];
+          toast('读取文件夹失败：' + (res.error || '无法读取文件夹'), 4000);
+        } else {
+          const list = Array.isArray(res) ? res : (res && Array.isArray(res.files) ? res.files : []);
+          state.files = list.map(p => ({ path: p, name: baseName(p) }));
+        }
+      } catch (e) {
+        state.files = [];
+        toast('读取文件夹失败：' + ((e && e.message) || e), 4000);
+      }
+    } else {
+      state.files = [];
+    }
     if (!state.batch) {
+      const seen = new Set(state.files.map(f => normPath(f.path)));
       for (const p of state.manualFiles) {
-        if (!state.files.some(f => f.path === p)) state.files.push({ path: p, name: p.split(/[\\/]/).pop() });
+        const key = normPath(p);
+        if (!seen.has(key)) { seen.add(key); state.files.push({ path: p, name: baseName(p) }); }
       }
     }
     state.selected = pickSelectedIndex(state.files, state.selectedPath);
     state.selectedPath = state.selected != null ? state.files[state.selected].path : '';
   } else {
-    // preview params
-    for (const k of ['theme', 'glass', 'mode', 'format', 'tab']) if (q.has(k)) state[k] = q.get(k);
+    // preview params（白名单校验，坏参数不再让所有面板消失 / 出现 NaN）
+    if (q.has('theme') && THEMES.some(t => t.id === q.get('theme'))) state.theme = q.get('theme');
+    if (q.has('glass') && ['none', 'frosted', 'liquid'].includes(q.get('glass'))) state.glass = q.get('glass');
+    if (q.has('mode') && ['fast', 'auto'].includes(q.get('mode'))) state.mode = q.get('mode');
+    if (q.has('format') && ['flac', 'wav'].includes(q.get('format'))) state.format = q.get('format');
+    if (q.has('tab') && ['mix', 'tutorial', 'settings'].includes(q.get('tab'))) state.tab = q.get('tab');
     if (q.has('monet')) state.monet = q.get('monet') !== '0';
-    if (q.has('alpha')) state.cardAlpha = Number(q.get('alpha'));
+    if (q.has('alpha')) {
+      const n = Number(q.get('alpha'));
+      if (Number.isFinite(n)) state.cardAlpha = Math.min(100, Math.max(40, n));
+    }
     if (q.has('reduce')) state.reduceMotion = q.get('reduce') === '1';
     state.files = SAMPLE_FILES.slice();
     state.indir = '/home/ye/Music';
@@ -1499,28 +1928,45 @@ async function loadSettings() {
 // ---------------------------------------------------------------------------
 // Drag & drop (Electron: expose dropped paths via api.onDrop if available)
 // ---------------------------------------------------------------------------
+let _dropBound = false;
 function bindDnD() {
-  if (api && api.onDrop) {
+  if (_dropBound) return; // 幂等：重复调用不叠加双份事件
+  _dropBound = true;
+  if (api && typeof api.onDrop === 'function') {
     api.onDrop(async (info) => {
       document.body.classList.remove('dragging');
       if (!info) return;
+      if (info.rejected && !info.dir && !(info.files && info.files.length) && !info.image) {
+        toast(`已忽略 ${info.rejected} 个不支持或不可读的文件`);
+        return;
+      }
       if (state.running) { toast('正在运行，完成后再拖入'); return; }
       try {
         if (info.dir) {
+          const prev = state.indir;
           state.indir = info.dir;
+          renderSettingsControls();
           $('#indir').value = state.indir;
-          await refreshFiles(true);
-          toast(`已切换音源文件夹：${state.files.length} 首`);
-          if (info.files && info.files.length) toast(`已切换文件夹（拖入的 ${info.files.length} 个文件未加入）`);
+          const ok = await refreshFiles(true);
+          if (!ok) { state.indir = prev; renderSettingsControls(); toast('拖入的文件夹不可读，已保留原文件夹', 3600); return; }
+          save(); // 拖入目录也要落盘（原来只有 files 分支 save）
+          const ignored = info.ignored ? `（已忽略 ${info.ignored} 个不支持的文件）` : '';
+          toast(`已切换音源文件夹：${state.files.length} 首${ignored}。勾选批量可处理整个文件夹`);
         } else if (info.files && info.files.length) {
+          const wasBatch = state.batch;
           let added = 0;
+          const manual = Array.isArray(state.manualFiles) ? state.manualFiles : (state.manualFiles = []);
+          const known = new Set([...state.files.map(f => normPath(f.path)), ...manual.map(normPath)]);
           for (const p of info.files) {
-            if (!state.files.some((f) => f.path === p)) {
-              state.files.push({ path: p, name: p.split(/[\\/]/).pop() });
-              if (!Array.isArray(state.manualFiles)) state.manualFiles = [];
-              if (!state.manualFiles.includes(p)) state.manualFiles.push(p);
-              added++;
-            }
+            if (!isAudioPath(p)) continue;
+            const key = normPath(p);
+            if (known.has(key)) continue;
+            known.add(key);
+            state.files.push({ path: p, name: baseName(p) });
+            manual.push(p);
+            state.selected = state.files.length - 1;
+            state.selectedPath = p;
+            added++;
           }
           if (state.selected == null && state.files.length) {
             state.selected = 0;
@@ -1529,10 +1975,16 @@ function bindDnD() {
           if (state.batch) { state.batch = false; renderSettingsControls(); }
           renderFiles();
           save();
-          toast(added ? `已添加 ${added} 首` : '这些文件已在列表里');
+          const notes = [added ? `已添加 ${added} 首` : '这些文件已在列表里'];
+          if (info.ignored) notes.push(`已忽略 ${info.ignored} 个不支持的文件`);
+          if (wasBatch) notes.push('已退出批量');
+          toast(notes.join('，'));
         } else if (info.image) {
           const data = await api.imageDataUrl(info.image);
-          if (data) await setImage('wallpaper', data, info.image);
+          if (data) { await setImage('wallpaper', data, info.image); toast('已设为壁纸'); }
+          else toast('无法读取这张图片');
+        } else if (info.rejected) {
+          toast(`已忽略 ${info.rejected} 个不支持或不可读的文件`);
         }
       } catch (e) {
         toast('拖入失败：' + (e.message || e));
@@ -1557,6 +2009,25 @@ function bindDnD() {
 // ---------------------------------------------------------------------------
 // Boot
 // ---------------------------------------------------------------------------
+// .switch-row 的文字标签点击也切换开关（label 里包的是 span[role=switch]，不会自动转发点击）
+function bindRowSwitchLabels() {
+  $$('.switch-row').forEach((row) => {
+    row.addEventListener('click', (e) => {
+      if (e.target && e.target.closest && e.target.closest('.switch')) return; // 点开关本身交给它的 click
+      const sw = row.querySelector('.switch');
+      if (sw) sw.click();
+    });
+  });
+}
+
+// 卡片入场/位移动画结束后补画一次液态玻璃（动画中间态测到的 rect 会造成取景错位）
+function bindGlassRepaintHooks() {
+  $$('.card').forEach((card) => {
+    card.addEventListener('animationend', (e) => { if (e.target === card) scheduleGlass(); });
+    card.addEventListener('transitionend', (e) => { if (e.target === card && e.propertyName === 'transform') scheduleGlass(); });
+  });
+}
+
 async function init() {
   // 预览/截图：?still=1 关掉过渡，避免在颜色过渡中途截到旧色
   const qs = new URLSearchParams(location.search);
@@ -1567,10 +2038,17 @@ async function init() {
   }
   // icons
   $$('[data-icon]').forEach(el => { el.textContent = ICONS[el.dataset.icon] || ICONS.help_outline; });
+  // 图标字体字形对读屏是私用区乱码：统一从无障碍树隐藏（按钮本身都有文字或 aria-label）
+  $$('.ms').forEach(el => el.setAttribute('aria-hidden', 'true'));
   setupSpringVars();
-  bindPointerShine();
+  if (isAppShell && !api) {
+    state._ipcBroken = true;
+    setStatus('窗口接口未就绪（window.upmix 缺失），无法运行。', 'err');
+  }
 
   await loadSettings();
+  // 记住启动时所在的亮/暗主题，顶栏「切换明暗」才能回到原来的那一档
+  rememberThemeFamily();
 
   renderThemeGrid();
   renderSettingsControls();
@@ -1578,12 +2056,21 @@ async function init() {
   applyTheme();
   applyCardImages();
 
+  // 系统“减少动态效果”偏好在运行时切换也要生效
+  if (reduceMQ) {
+    const onRM = () => applyTheme();
+    if (reduceMQ.addEventListener) reduceMQ.addEventListener('change', onRM);
+    else if (reduceMQ.addListener) reduceMQ.addListener(onRM);
+  }
+
   syncAllParams();
   bindSwitches();
   bindSettings();
   bindDnD();
   bindRunEvents();
   initStagger();
+  bindRowSwitchLabels();
+  bindGlassRepaintHooks();
 
   setMode(state.mode);
   renderFiles();
@@ -1592,7 +2079,7 @@ async function init() {
   // topbar fields
   $('#indir').value = state.indir || '';
   $('#outdir').value = state.outdir || '';
-  if (state.outdir) $('#btn-outdir').textContent = `输出：${state.outdir.split('/').pop() || state.outdir}`;
+  renderOutdirLabel();
 
   // restore tab
   if (state.tab && state.tab !== 'mix') switchTab(state.tab);
@@ -1612,9 +2099,12 @@ async function init() {
   });
   // 关窗前把 300ms 节流里没落盘的设置补写一次
   window.addEventListener('beforeunload', () => {
-    if (api) { try { api.saveSettings(snapshot()); } catch (e) { /* ignore */ } }
+    if (api) { clearTimeout(saveTimer); try { api.saveSettings(snapshot()); } catch (e) { /* ignore */ } }
   });
 
 }
 
-init();
+init().catch((e) => {
+  try { setStatus('初始化失败：' + ((e && e.message) || e), 'err'); } catch (err) { /* ignore */ }
+  reportClientError('init failed: ' + ((e && e.stack) || e));
+});

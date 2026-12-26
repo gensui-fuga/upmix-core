@@ -21,7 +21,7 @@ pub mod upmix;
 pub mod fileio {
     use crate::io::pcm::AudioBuffer;
     use crate::io::{flac, wav};
-    use anyhow::{bail, Result};
+    use anyhow::{bail, Context, Result};
     use std::path::Path;
 
     fn ext(path: &Path) -> String {
@@ -49,8 +49,20 @@ pub mod fileio {
         std::path::PathBuf::from(name)
     }
 
+    /// 退出时无论成功失败都删掉临时 WAV（旧实现只在成功分支 remove，ffmpeg 非 0
+    /// 退出/解码失败会在 /tmp 残留 `upmix-dec-*.wav`，批量失败会越积越多）。
+    struct TempWavCleanup(std::path::PathBuf);
+    impl Drop for TempWavCleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
     /// 用自带的 ffmpeg 把 mp3 / m4a / ogg 之类解码成 WAV 再读。
-    fn decode_with_ffmpeg(path: &Path) -> Result<AudioBuffer> {
+    ///
+    /// `bits_hint` 是已知的源位深：>24（32-bit FLAC）时输出 pcm_s32le，保住低 8 位；
+    /// 其余保持历史的 pcm_s24le（16-bit 损坏 FLAC 降级后是 24-bit，测试有断言）。
+    fn decode_with_ffmpeg(path: &Path, bits_hint: Option<u32>) -> Result<AudioBuffer> {
         let ff = ffmpeg_path();
         // 临时名必须唯一：以前只带 PID，同一个进程里连着解两个文件（GUI 批量、
         // CLI 批处理）会互相覆盖，读到的可能是上一个文件的音频。
@@ -60,19 +72,40 @@ pub mod fileio {
             .unwrap_or(0);
         let tmp =
             std::env::temp_dir().join(format!("upmix-dec-{}-{nanos}.wav", std::process::id()));
+        let _cleanup = TempWavCleanup(tmp.clone());
+        let codec = match bits_hint {
+            Some(b) if b > 24 => "pcm_s32le",
+            _ => "pcm_s24le",
+        };
         let out = std::process::Command::new(&ff)
             .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
             .arg(path)
-            .args(["-c:a", "pcm_s24le"])
+            .args(["-c:a", codec])
             .arg(&tmp)
             .output();
         match out {
             Ok(o) if o.status.success() => {
-                let buf = wav::read(&tmp);
-                let _ = std::fs::remove_file(&tmp);
-                buf
+                wav::read(&tmp).with_context(|| format!("reading ffmpeg output for {}", path.display()))
             }
-            Ok(_) => bail!("ffmpeg 解不开 {}", path.display()),
+            Ok(o) => {
+                // 旧实现把 ffmpeg 的 stderr 捕获后直接丢弃，只给一句“解不开”。
+                let stderr = String::from_utf8_lossy(&o.stderr);
+                let stderr = stderr.trim();
+                let tail: String = stderr
+                    .chars()
+                    .rev()
+                    .take(600)
+                    .collect::<String>()
+                    .chars()
+                    .rev()
+                    .collect();
+                bail!(
+                    "ffmpeg 解不开 {}（退出状态 {}）：{}",
+                    path.display(),
+                    o.status,
+                    if tail.is_empty() { "（无 stderr 输出）" } else { &tail }
+                )
+            }
             Err(e) => bail!(
                 "不支持 .{} 格式，而且旁边没有可用的 ffmpeg（{e}）。\n\
                  发行包里就带了一份 ffmpeg，把它和程序放在同一目录即可。",
@@ -119,23 +152,37 @@ pub mod fileio {
                 // 必然失败，报原始错误更有用。flac::read 用 .context() 保留了
                 // source 链（见那边注释），这里的 downcast 才成立。
                 flac::read(path).or_else(|e| {
-                    let is_claxon = e
-                        .chain()
-                        .any(|c| c.downcast_ref::<claxon::Error>().is_some());
-                    if is_claxon {
-                        decode_with_ffmpeg(path)
+                    // 只有格式/不支持类错误才值得降级；claxon::Error::IoError（文件
+                    // 不存在/无权限）也被算进来时，ffmpeg 只会把原始 IO 原因吞掉、
+                    // 换成一句“ffmpeg 解不开”。IO 错误直接原样返回。
+                    let is_format = e.chain().any(|c| {
+                        matches!(
+                            c.downcast_ref::<claxon::Error>(),
+                            Some(claxon::Error::FormatError(_)) | Some(claxon::Error::Unsupported(_))
+                        )
+                    });
+                    if is_format {
+                        // claxon 0.4.3 不支持 32-bit FLAC（帧头 tag 7 被当保留值），
+                        // 但它 open 时已读到 STREAMINFO：拿源位深让 ffmpeg 用
+                        // pcm_s32le 解，32-bit 源不再被 pcm_s24le 砍掉低 8 位。
+                        let hint = claxon::FlacReader::open(path)
+                            .ok()
+                            .map(|r| r.streaminfo().bits_per_sample)
+                            .filter(|&b| b > 24);
+                        decode_with_ffmpeg(path, hint)
                     } else {
                         Err(e)
                     }
                 })
             }
             "wav" | "wave" => wav::read(path).or_else(|e| {
-                // hound 不认 8/20-bit、ADPCM、64-bit float、奇数长度附加 chunk 等
+                // hound 不认 20-bit、ADPCM、64-bit float、奇数长度附加 chunk 等
                 // 合法/常见的 WAV；和 FLAC 一样，失败就交给 ffmpeg 再试一次。
-                decode_with_ffmpeg(path).map_err(|_| e)
+                // 8-bit 现在由 wav::read 原生读入（见 wav.rs），不再走这里。
+                decode_with_ffmpeg(path, None).map_err(|_| e)
             }),
             // 其他格式（mp3/m4a/ogg/aac…）交给自带 ffmpeg，反正它就在旁边。
-            _ => decode_with_ffmpeg(path),
+            _ => decode_with_ffmpeg(path, None),
         }
     }
 

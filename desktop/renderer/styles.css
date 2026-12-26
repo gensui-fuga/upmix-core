@@ -6,13 +6,13 @@
   font-family: 'UISans';
   src: url('../assets/LXGWBright-Regular.ttf') format('truetype');
   font-weight: 300 500;
-  font-display: block;
+  font-display: swap;
 }
 @font-face {
   font-family: 'UISans';
   src: url('../assets/LXGWBright-Medium.ttf') format('truetype');
   font-weight: 600 900;
-  font-display: block;
+  font-display: swap;
 }
 @font-face {
   font-family: 'Icons';
@@ -349,8 +349,9 @@ html[data-theme="neon"] .btn.primary {
   overflow: hidden;
   transform: translateZ(0);
 }
-.card:hover { transform: translateY(-3px); box-shadow: var(--shadow-float); }
-.card:active { transform: translateY(-1px) scale(.997); }
+/* 悬停/按下只换阴影，不位移整卡：整卡 transform 会带着内部滑块/输入框在指针下漂移 */
+.card:hover { box-shadow: var(--shadow-float); }
+.card:active { box-shadow: var(--shadow-lift); }
 
 /* glass modes —— 无玻璃 / 磨砂玻璃(Google) / 液态玻璃(FlClash ultra) */
 html[data-glass="none"] .card {
@@ -417,6 +418,7 @@ html:not([data-glass="liquid"]) .card .glass-canvas { display: none; }
   border: 0; background: transparent; color: var(--accent); font-size: 12.5px; font-weight: 600;
   display: inline-flex; align-items: center; gap: 4px; padding: 5px 8px; border-radius: 8px; cursor: pointer;
   transition: background var(--dur-fast) var(--ease), transform var(--dur-fast) var(--ease);
+  min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 .text-btn .ms { font-size: 15px; }
 .text-btn:hover { background: var(--accent-soft); }
@@ -430,7 +432,7 @@ html:not([data-glass="liquid"]) .card .glass-canvas { display: none; }
   border-radius: 14px; background: rgba(var(--field-rgb), .72); border: 1px solid var(--outline);
   transition: border-color var(--dur-fast) var(--ease), box-shadow var(--dur-fast) var(--ease);
 }
-.field:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+.field:focus-within { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent); }
 .field .ms { font-size: 17px; color: var(--ink3); }
 .field input {
   flex: 1; min-width: 0; border: 0; outline: 0; background: transparent; color: var(--ink);
@@ -485,12 +487,14 @@ html:not([data-glass="liquid"]) .card .glass-canvas { display: none; }
 .file-row .ms { font-size: 18px; color: var(--ink3); }
 .file-row .fname { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .file-row .fmeta { font-size: 11px; color: var(--ink3); }
+.file-row .fmeta { flex: none; max-width: 88px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ftag {
   font-size: 9.5px; font-weight: 700; letter-spacing: .04em; color: var(--ink3);
   border: 1px solid var(--outline); border-radius: 6px; padding: 1px 5px; line-height: 1.4;
   background: rgba(var(--surface-rgb), .35);
 }
-.fcheck { display: inline-grid; place-items: center; width: 20px; height: 20px; border-radius: 50%; background: var(--accent); color: var(--on-accent); }
+.fcheck { display: none; place-items: center; width: 20px; height: 20px; border-radius: 50%; background: var(--accent); color: var(--on-accent); flex: none; }
+.file-row.sel .fcheck { display: inline-grid; }
 .fcheck .ms { font-size: 14px; color: var(--on-accent); }
 .file-row.sel { background: var(--accent-soft); color: var(--accent-soft-ink); font-weight: 600; }
 .file-row.sel .ms { color: var(--accent); }
@@ -502,6 +506,8 @@ html:not([data-glass="liquid"]) .card .glass-canvas { display: none; }
 .row { display: flex; align-items: center; }
 .between { justify-content: space-between; }
 #row-batch { margin-top: 10px; gap: 8px; }
+.switch-row { flex: none; white-space: nowrap; }
+#btn-outdir { flex: 0 1 auto; max-width: 58%; }
 
 /* ---------- switch ---------- */
 .switch-row { display: inline-flex; align-items: center; gap: 9px; font-size: 12.5px; color: var(--ink2); cursor: pointer; }
@@ -555,6 +561,8 @@ html:not([data-glass="liquid"]) .card .glass-canvas { display: none; }
 .chips button:hover { transform: translateY(-1px); }
 .chips button.on { background: var(--accent-soft); color: var(--accent-soft-ink); border-color: transparent; }
 .chips button:active { transform: scale(.95); }
+.chips button:disabled { opacity: .45; cursor: not-allowed; }
+.chips button:disabled:hover { transform: none; border-color: var(--outline); color: var(--ink2); }
 
 /* ---------- sliders ---------- */
 .slider-row { display: grid; grid-template-columns: 104px 1fr 56px; align-items: center; gap: 10px; margin-top: 9px; font-size: 12.5px; color: var(--ink2); }
@@ -574,6 +582,7 @@ input[type="range"]::-webkit-slider-thumb {
   transition: transform var(--dur-fast) var(--ease);
 }
 input[type="range"]:active::-webkit-slider-thumb { transform: scale(1.15); }
+input[type="range"]:disabled { opacity: .45; cursor: not-allowed; }
 
 /* ---------- progress / status ---------- */
 .progress { position: relative; height: 8px; margin: 12px 0 2px; border-radius: 999px; background: var(--track); overflow: hidden; }
@@ -691,17 +700,28 @@ input[type="range"]:active::-webkit-slider-thumb { transform: scale(1.15); }
 .toast {
   position: fixed; left: 50%; bottom: 86px; transform: translate(-50%, 12px); z-index: 50;
   background: rgba(var(--ink-rgb), .86); color: rgb(var(--page-rgb)); font-size: 12.5px; font-weight: 500;
-  padding: 8px 14px; border-radius: 999px; opacity: 0; pointer-events: none;
+  padding: 9px 14px; border-radius: 16px; opacity: 0; pointer-events: none;
   transition: opacity var(--dur-mid) var(--ease), transform .4s var(--spring-snappy);
-  max-width: 86%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  max-width: min(86%, 520px); white-space: normal; overflow-wrap: anywhere; line-height: 1.45;
+  text-align: left; user-select: text;
 }
-.toast.show { opacity: 1; transform: translate(-50%, 0); }
+.toast.show { opacity: 1; transform: translate(-50%, 0); pointer-events: auto; }
 
 /* ---------- reduced motion ---------- */
-@media (prefers-reduced-motion: reduce) { :root { --motion: .01; } }
+@media (prefers-reduced-motion: reduce) {
+  :root { --motion: .01; }
+  html, .views { scroll-behavior: auto; }
+  /* JS 还没加载（或内联 --motion 覆盖）时也按系统偏好兜底 */
+  *, *::before, *::after {
+    animation-duration: 1ms !important; animation-iteration-count: 1 !important; animation-delay: 0ms !important;
+    transition-duration: 1ms !important; transition-delay: 0ms !important; scroll-behavior: auto !important;
+  }
+}
 html.reduce-motion { --motion: .01; }
+html.reduce-motion .views { scroll-behavior: auto; }
 html.reduce-motion *, html.reduce-motion *::before, html.reduce-motion *::after {
-  animation-duration: 1ms !important; animation-iteration-count: 1 !important; transition-duration: 1ms !important;
+  animation-duration: 1ms !important; animation-iteration-count: 1 !important; animation-delay: 0ms !important;
+  transition-duration: 1ms !important; transition-delay: 0ms !important; scroll-behavior: auto !important;
 }
 
 body.dragging::after {

@@ -1,4 +1,7 @@
-//! FLAC read (claxon) / write (flacenc). Bit depth and sample rate are kept.
+//! FLAC read (claxon) / write (flacenc, or the reference `flac` CLI when on
+//! PATH). Sample rate and depth are kept where the encoder supports it:
+//! 32-bit needs the external CLI (bundled flacenc 0.5.1 tops out at 24-bit and
+//! silently gets a 24-bit downgrade with an explicit warning).
 //!
 //! FLAC has no per-channel mask metadata, so a 6-channel stream uses the
 //! standard assignment FL FR FC LFE BL BR, which FFmpeg reports as `5.1`.
@@ -17,7 +20,22 @@ pub fn read(path: &Path) -> Result<AudioBuffer> {
     let bits = info.bits_per_sample;
     let sample_rate = info.sample_rate;
     let channels = info.channels as usize;
-    let mut data: Vec<Vec<i32>> = vec![Vec::new(); channels];
+    if channels == 0 || channels > 8 {
+        bail!("FLAC 声道数 {channels} 不合法（应为 1..=8）");
+    }
+    if sample_rate == 0 {
+        bail!("FLAC have sample_rate 0（STREAMINFO 非法）");
+    }
+    if !(1..=32).contains(&bits) {
+        bail!("FLAC 位深 {bits} 不合法");
+    }
+    // 直接按块转成 f64 平面：不再先攒完整的 Vec<Vec<i32>> 再整体转换（旧实现
+    // 24-bit/96k 一小时光中间副本就多 4GB）。同时检查解码样本是否超出
+    // STREAMINFO 位深允许的范围——claxon 用帧头位深解码、用 STREAMINFO 位深
+    // 归一化，帧头位深偏大时会放大成爆音，这里把它当损坏文件拒绝（上层会降级 ffmpeg）。
+    let scale = AudioBuffer::scale(bits);
+    let limit = 1i64 << (bits - 1);
+    let mut data: Vec<Vec<f64>> = (0..channels).map(|_| Vec::new()).collect();
     let mut frame_reader = reader.blocks();
     let mut block = Block::empty();
     loop {
@@ -42,10 +60,23 @@ pub fn read(path: &Path) -> Result<AudioBuffer> {
             ));
         }
         for (ch, chan) in data.iter_mut().enumerate() {
-            chan.extend_from_slice(block.channel(ch as u32));
+            let samples = block.channel(ch as u32);
+            if let Some(&bad) = samples
+                .iter()
+                .find(|&&v| (v as i64) < -limit || (v as i64) >= limit)
+            {
+                return Err(anyhow::anyhow!(
+                    "FLAC 样本 {bad} 超出 STREAMINFO {bits}-bit 范围（帧位深与头不一致，文件损坏）"
+                ));
+            }
+            chan.extend(samples.iter().map(|&v| v as f64 / scale));
         }
     }
-    Ok(AudioBuffer::from_i32_planar(data, sample_rate, bits))
+    Ok(AudioBuffer {
+        sample_rate,
+        bits_per_sample: bits,
+        data,
+    })
 }
 
 /// True when the reference `flac` command-line encoder is on PATH.
@@ -91,7 +122,7 @@ fn write_cli(path: &Path, buf: &AudioBuffer) -> Result<()> {
         .stdin(Stdio::piped())
         .spawn()
         .context("spawning flac CLI")?;
-    {
+    let write_res: Result<()> = (|| {
         let stdin = child.stdin.as_mut().expect("piped stdin");
         let n = buf.num_frames();
         let batch: usize = 8192;
@@ -109,8 +140,17 @@ fn write_cli(path: &Path, buf: &AudioBuffer) -> Result<()> {
         if !chunk.is_empty() {
             stdin.write_all(&chunk).context("writing PCM to flac")?;
         }
-    }
+        Ok(())
+    })();
     drop(child.stdin.take());
+    if let Err(e) = write_res {
+        // 写 stdin 失败（flac 提前退出/磁盘满/管道断裂）时，flac 子进程可能还活着
+        // 且仍持有 -o path。必须 kill + wait，否则回退到内置编码器时两个进程
+        // 并发写同一个输出文件，还会留下僵尸进程。
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(e);
+    }
     let status = child.wait().context("waiting for flac CLI")?;
     if !status.success() {
         bail!("flac CLI exited with {status}");
@@ -122,24 +162,28 @@ fn write_cli(path: &Path, buf: &AudioBuffer) -> Result<()> {
 /// cover art — into the output; the channel-layout tag is added on top.
 pub fn write(path: &Path, buf: &AudioBuffer, source: Option<&Path>) -> Result<()> {
     buf.validate()?;
-    // FLAC 的常见实现只稳到 24bit：32bit（尤其是浮点 WAV 源）先降到 24 再编。
-    if buf.bits_per_sample > 24 {
-        eprintln!(
-            "warning: FLAC 输出最高 24-bit（编码器上限）；{}bit 源会降为 24-bit（不是无损保留）",
-            buf.bits_per_sample
-        );
+    let channels = buf.num_channels();
+    if channels == 0 || channels > 8 {
+        bail!("FLAC 支持 1..=8 声道（当前 {channels}）");
     }
-    let lowered;
-    let buf = if buf.bits_per_sample > 24 {
-        let mut b = buf.clone();
-        b.bits_per_sample = 24;
-        lowered = b;
-        &lowered
-    } else {
-        buf
-    };
+    // 编码器认识的位深白名单：flacenc 8/12/16/20/24，flac CLI 8/16/24/32。
+    if !matches!(buf.bits_per_sample, 8 | 12 | 16 | 20 | 24 | 32) {
+        bail!("FLAC 不支持 {}-bit 位深（支持 8/12/16/20/24/32）", buf.bits_per_sample);
+    }
+    if let Some(src) = source {
+        if crate::metadata::same_file(src, path) {
+            bail!(
+                "FLAC 输出与源是同一个文件：{}（拒绝原地覆盖，会丢失源标签/音频）",
+                path.display()
+            );
+        }
+    }
+    // 32-bit：只有外部 `flac` CLI（1.4+，支持 --bps 32）能真 32-bit 编码；
+    // 内置 flacenc 0.5.1 的 MAX_BITS_PER_SAMPLE = 24，FrameHeader 也拒绝 B32。
+    // 有 CLI 时原样交给它；没有或失败时才降到 24 并明确警告（不假装无损）。
+    let cli_available = flac_cli_available();
     let mut encoded = false;
-    if flac_cli_available() {
+    if cli_available {
         match write_cli(path, buf) {
             Ok(()) => encoded = true,
             Err(e) => eprintln!(
@@ -148,9 +192,28 @@ pub fn write(path: &Path, buf: &AudioBuffer, source: Option<&Path>) -> Result<()
         }
     }
     if !encoded {
-        write_enc(path, buf)?;
+        let lowered;
+        let work = if buf.bits_per_sample > 24 {
+            eprintln!(
+                "warning: 内置 FLAC 编码器（flacenc 0.5.1）最高 24-bit；{}bit 源会降为 24-bit（不是无损保留；装 flac 命令行才能写 32-bit）",
+                buf.bits_per_sample
+            );
+            let mut b = buf.clone();
+            b.bits_per_sample = 24;
+            lowered = b;
+            &lowered
+        } else {
+            buf
+        };
+        write_enc(path, work)?;
     }
-    let extra = vec!["WAVEFORMATEXTENSIBLE_CHANNEL_MASK=0x003F".to_string()];
+    // 声道掩码按实际声道数写：旧实现不管几声道都硬塞 6 声道的 0x003F（自带
+    // 2ch 测试写出的也是 0x003F，语义错误）。2ch/6ch 写对应掩码，其它声道数不写。
+    let extra: Vec<String> = match channels {
+        2 => vec!["WAVEFORMATEXTENSIBLE_CHANNEL_MASK=0x0003".to_string()],
+        6 => vec!["WAVEFORMATEXTENSIBLE_CHANNEL_MASK=0x003F".to_string()],
+        _ => Vec::new(),
+    };
     crate::metadata::inject_into_flac(path, source, &extra)?;
     Ok(())
 }

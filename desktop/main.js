@@ -17,8 +17,11 @@ const SCAN_SKIP = new Set(['mp4', 'mka', 'ac3', 'dts', 'wma']);
 const IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'webp', 'bmp', 'gif', 'avif']);
 
 const APP_DIR = __dirname;
+const APP_HOST = 'upmix';
 let child = null;
 let cancelled = false;
+let killTimer = null;
+let settingsWriteChain = Promise.resolve();
 
 // ---------------------------------------------------------------------------
 // 日志：userData/logs/upmix-<时间戳>.log（主进程 + upmix-core 的 stdout/stderr 全录）
@@ -83,8 +86,25 @@ function createWindow() {
       webSecurity: true,
     },
   });
-  win.once('ready-to-show', () => win.show());
-  win.loadURL('app://upmix/renderer/index.html');
+  const showOnce = () => { if (!win.isDestroyed() && !win.isVisible()) win.show(); };
+  win.once('ready-to-show', showOnce);
+  // 导航拦截：只允许本地 app://upmix/ 页面（远程页面拿不到 preload 的 IPC 能力）
+  const isAppUrl = (url) => { try { const u = new URL(url); return u.protocol === 'app:' && u.host === APP_HOST; } catch (e) { return false; } };
+  win.webContents.on('will-navigate', (e, url) => { if (!isAppUrl(url)) e.preventDefault(); });
+  win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  win.webContents.on('did-fail-load', (_e, code, desc, _url, isMainFrame) => {
+    if (!isMainFrame) return;
+    logLine(`页面加载失败 code=${code} ${desc}`);
+    showOnce();
+  });
+  win.webContents.on('render-process-gone', (_e, details) => {
+    logLine(`渲染进程退出 reason=${(details && details.reason) || 'unknown'}`);
+  });
+  win.loadURL(`app://${APP_HOST}/renderer/index.html`).catch((e) => {
+    logLine(`loadURL 失败: ${e && e.message ? e.message : e}`);
+    showOnce();
+  });
+  setTimeout(showOnce, 4000); // ready-to-show 一直不来的兜底，别让窗口永久隐身
   win.center();
   return win;
 }
@@ -94,14 +114,22 @@ app.whenReady().then(() => {
   Menu.setApplicationMenu(null);
   logLine(`Upmix Desktop 启动 core=${corePath()} userData=${app.getPath('userData')} log=${ensureLogFile()}`);
 
-  protocol.handle('app', (request) => {
+  protocol.handle('app', async (request) => {
     try {
       const u = new URL(request.url);
+      if (u.host !== APP_HOST) return new Response('Forbidden', { status: 403 });
       let rel = decodeURIComponent(u.pathname);
       if (rel === '/' || rel === '') rel = '/renderer/index.html';
       const file = path.normalize(path.join(APP_DIR, rel));
-      if (!file.startsWith(APP_DIR)) return new Response('Forbidden', { status: 403 });
-      return net.fetch(pathToFileURL(file).toString());
+      // 前缀必须带分隔符，否则同前缀的兄弟目录（desktop-old/…）会被放行
+      if (file !== APP_DIR && !file.startsWith(APP_DIR + path.sep)) return new Response('Forbidden', { status: 403 });
+      // 再按真实路径复查一次，防 symlink 逃出 desktop/
+      let real = file;
+      try { real = await fsp.realpath(file); } catch (e) { /* 不存在：交给 net.fetch 走 404 */ }
+      let appReal = APP_DIR;
+      try { appReal = await fsp.realpath(APP_DIR); } catch (e) { /* ignore */ }
+      if (real !== appReal && !real.startsWith(appReal + path.sep)) return new Response('Forbidden', { status: 403 });
+      try { return await net.fetch(pathToFileURL(real).toString()); } catch (e) { return new Response('Not found', { status: 404 }); }
     } catch (e) {
       return new Response('Not found', { status: 404 });
     }
@@ -112,6 +140,10 @@ app.whenReady().then(() => {
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();
   });
+});
+
+app.on('before-quit', () => {
+  if (child) { try { child.kill('SIGTERM'); } catch (e) { /* ignore */ } }
 });
 
 app.on('window-all-closed', () => {
@@ -177,8 +209,8 @@ async function writeSettings(s) {
 // ---------------------------------------------------------------------------
 // 只扫目录顶层，规则与 CLI --batch 对齐（不递归）；符号链接也跟随一次 stat。
 async function walkAudio(dir, _depth, out) {
-  let entries;
-  try { entries = await fsp.readdir(dir, { withFileTypes: true }); } catch (e) { return; }
+  // readdir 失败直接抛给调用方，由 IPC 回传具体错误（不再静默吞成“0 首”）
+  const entries = await fsp.readdir(dir, { withFileTypes: true });
   entries.sort((a, b) => a.name.localeCompare(b.name));
   for (const ent of entries) {
     if (ent.name.startsWith('.')) continue;
@@ -203,7 +235,6 @@ function mimeFor(p) {
     case 'gif': return 'image/gif';
     case 'bmp': return 'image/bmp';
     case 'avif': return 'image/avif';
-    case 'svg': return 'image/svg+xml';
     default: return 'image/jpeg';
   }
 }
@@ -213,8 +244,11 @@ function mimeFor(p) {
 // ---------------------------------------------------------------------------
 function corePath() {
   const exe = process.platform === 'win32' ? 'upmix-core.exe' : 'upmix-core';
+  const usable = (p) => {
+    try { return fs.statSync(p).isFile() && (fs.accessSync(p, fs.constants.X_OK), true); } catch (e) { return false; }
+  };
   const env = process.env.UPMIX_CORE;
-  if (env && fs.existsSync(env)) return env;
+  if (env && usable(env)) return env;
   const cands = [
     path.join(process.resourcesPath || '', 'bin', exe),
     path.join(APP_DIR, 'bin', exe),
@@ -222,17 +256,17 @@ function corePath() {
     path.join(APP_DIR, '..', 'target', 'debug', exe),
   ];
   for (const c of cands) {
-    try { if (fs.existsSync(c)) return c; } catch (e) { /* ignore */ }
+    if (usable(c)) return c;
   }
   return exe;
 }
 
 function buildArgs(opts) {
   const a = [];
-  if (opts.batch) a.push('--batch', expandHome(opts.batch));
-  else if (opts.input) a.push(expandHome(opts.input));
-  if (opts.outdir) a.push('--outdir', expandHome(opts.outdir));
-  a.push('--mode', opts.mode === 'auto' ? 'auto' : 'fast');
+  // 带值选项统一 --flag=value：路径以 '-' 开头也不会被 clap 当成新选项
+  if (opts.batch) a.push(`--batch=${expandHome(opts.batch)}`);
+  if (opts.outdir) a.push(`--outdir=${expandHome(opts.outdir)}`);
+  a.push(`--mode=${opts.mode === 'auto' ? 'auto' : 'fast'}`);
   // 数值参数统一用 --flag=value（负数的 -3 不会 clap 当成新选项）
   if (opts.mode === 'auto') {
     if (opts.keepStems) a.push('--keep-stems');
@@ -251,13 +285,21 @@ function buildArgs(opts) {
     a.push(`--vocal-boost-db=${opts.fast.vocal ?? 2}`);
     a.push(`--win-size=${opts.fast.win ?? 4096}`);
   }
-  if (opts.format) a.push('--format', opts.format);
+  if (opts.format) a.push(`--format=${opts.format}`);
   if (opts.progress) a.push('--progress');
+  // 位置参数放最后并用 -- 终止选项解析：'-song.flac' 这类文件名不再被当成选项
+  if (!opts.batch && opts.input) a.push('--', expandHome(opts.input));
   return a;
 }
 
+// 三个选择框都挂到父窗口上（Linux 下不挂会非模态、跑到主窗口后面）
+function pickDialog(opts) {
+  const w = BrowserWindow.getFocusedWindow() || BrowserWindow.getAllWindows()[0];
+  return w ? dialog.showOpenDialog(w, opts) : dialog.showOpenDialog(opts);
+}
+
 function registerIpc() {
-  ipcMain.on('renderer:error', (_e, msg) => console.error('[renderer]', msg));
+  ipcMain.on('renderer:error', (_e, msg) => logLine('[renderer] ' + msg));
   ipcMain.handle('env:home', () => {
     const home = app.getPath('home');
     try {
@@ -267,7 +309,12 @@ function registerIpc() {
     return home;
   });
   ipcMain.handle('settings:load', () => readSettings());
-  ipcMain.handle('settings:save', (_e, s) => writeSettings(s));
+  // 写盘串行化：前一次没落完时后一次排队，避免两次并发写互相覆盖
+  ipcMain.handle('settings:save', (_e, s) => {
+    const next = settingsWriteChain.then(() => writeSettings(s), () => writeSettings(s));
+    settingsWriteChain = next.then(() => undefined, () => undefined);
+    return next;
+  });
   ipcMain.handle('logs:path', () => ensureLogFile());
   ipcMain.handle('logs:open', async () => {
     const f = ensureLogFile();
@@ -277,20 +324,20 @@ function registerIpc() {
   });
 
   ipcMain.handle('pick:files', async () => {
-    const r = await dialog.showOpenDialog({
+    const r = await pickDialog({
       properties: ['openFile', 'multiSelections'],
-      filters: [{ name: '音频', extensions: [...AUDIO_EXTS] }, { name: '所有文件', extensions: ['*'] }],
+      filters: [{ name: '音频', extensions: [...AUDIO_EXTS] }],
     });
     return r.canceled ? [] : r.filePaths;
   });
 
   ipcMain.handle('pick:folder', async () => {
-    const r = await dialog.showOpenDialog({ properties: ['openDirectory', 'createDirectory'] });
+    const r = await pickDialog({ properties: ['openDirectory', 'createDirectory'] });
     return r.canceled || !r.filePaths.length ? null : r.filePaths[0];
   });
 
   ipcMain.handle('pick:image', async () => {
-    const r = await dialog.showOpenDialog({
+    const r = await pickDialog({
       properties: ['openFile'],
       filters: [{ name: '图片', extensions: [...IMAGE_EXTS] }],
     });
@@ -298,39 +345,67 @@ function registerIpc() {
   });
 
   ipcMain.handle('fs:listAudio', async (_e, dir) => {
-    const target = expandHome(dir);
+    const target = expandHome(String(dir || '').trim());
+    if (!target) return { ok: false, error: '请先选择音乐文件夹' };
+    try {
+      const st = await fsp.stat(target);
+      if (!st.isDirectory()) return { ok: false, error: '路径不是文件夹' };
+    } catch (e) {
+      if (e && e.code === 'ENOENT') return { ok: false, error: '文件夹不存在' };
+      if (e && e.code === 'EACCES') return { ok: false, error: '没有权限读取这个文件夹' };
+      return { ok: false, error: String((e && e.message) || e) };
+    }
     const out = [];
-    await walkAudio(target, 2, out);
-    return out;
+    try { await walkAudio(target, 2, out); }
+    catch (e) {
+      if (e && e.code === 'EACCES') return { ok: false, error: '没有权限读取这个文件夹' };
+      return { ok: false, error: String((e && e.message) || e) };
+    }
+    return { ok: true, files: out };
   });
 
   ipcMain.handle('image:dataUrl', async (_e, p) => {
     try {
-      const buf = await fsp.readFile(expandHome(p));
-      return `data:${mimeFor(p)};base64,${buf.toString('base64')}`;
+      const target = expandHome(String(p || ''));
+      const ext = path.extname(target).slice(1).toLowerCase();
+      if (!IMAGE_EXTS.has(ext)) return null;
+      const st = await fsp.stat(target);
+      if (!st.isFile() || st.size > 64 * 1024 * 1024) return null;
+      const buf = await fsp.readFile(target);
+      return `data:${mimeFor(target)};base64,${buf.toString('base64')}`;
     } catch (e) {
       return null;
     }
   });
 
-  ipcMain.on('drop:paths', async (event, paths) => {
+  ipcMain.on('drop:paths', async (event, payload) => {
     try {
-      if (!Array.isArray(paths) || !paths.length) return;
-      const sender = event.sender;
+      const paths = Array.isArray(payload) ? payload : (payload && Array.isArray(payload.paths) ? payload.paths : []);
+      let ignored = (!Array.isArray(payload) && payload && Number.isFinite(payload.skipped)) ? payload.skipped : 0;
       const dirs = [], files = [], images = [];
       for (const p of paths) {
         let st;
-        try { st = await fsp.stat(p); } catch (e) { continue; }
+        try { st = await fsp.stat(p); } catch (e) { ignored++; continue; }
         if (st.isDirectory()) dirs.push(p);
         else {
           const ext = path.extname(p).slice(1).toLowerCase();
           if (AUDIO_EXTS.has(ext)) files.push(p);
           else if (IMAGE_EXTS.has(ext)) images.push(p);
+          else ignored++;
         }
       }
-      if (dirs.length) sender.send('upmix:drop', { dir: dirs[0] });
-      if (files.length) sender.send('upmix:drop', { files });
-      if (images.length) sender.send('upmix:drop', { image: images[0] });
+      if (dirs.length > 1) ignored += dirs.length - 1;
+      if (images.length > 1) ignored += images.length - 1;
+      const events = [];
+      if (dirs.length) events.push({ dir: dirs[0] });
+      if (files.length) events.push({ files });
+      if (images.length) events.push({ image: images[0] });
+      if (ignored > 0) {
+        if (events.length) events[0].ignored = ignored;
+        else events.push({ rejected: ignored });
+      }
+      const send = (msg) => { try { if (!event.sender.isDestroyed()) event.sender.send('upmix:drop', msg); } catch (e) { /* ignore */ } };
+      events.forEach(send);
     } catch (e) { /* ignore */ }
   });
 
@@ -349,15 +424,17 @@ function registerIpc() {
     }
     child = proc;
     cancelled = false;
+    clearTimeout(killTimer); killTimer = null;
     const sender = event.sender;
     const send = (payload) => {
       try { if (!sender.isDestroyed()) sender.send('upmix:event', payload); } catch (e) { /* window closed */ }
     };
     send({ type: 'started', exe, args });
     let spawnErr = null;
+    let spawnFailed = false;
     let buf = '';
     const push = (data) => {
-      buf += data.toString('utf8');
+      buf += typeof data === 'string' ? data : data.toString('utf8');
       let idx;
       while ((idx = buf.indexOf('\n')) >= 0) {
         const line = buf.slice(0, idx).replace(/\r$/, '');
@@ -368,22 +445,34 @@ function registerIpc() {
         }
       }
     };
+    // 流式解码：多字节中文被拆到两个 chunk 时不会再变乱码
+    proc.stdout.setEncoding('utf8');
+    proc.stderr.setEncoding('utf8');
     proc.stdout.on('data', push);
     proc.stderr.on('data', push);
     proc.on('error', (err) => {
       if (child === proc) child = null;
       cancelled = false;
+      spawnFailed = true;
       spawnErr = err.message || String(err);
       logLine(`core 错误: ${spawnErr}`);
       send({ type: 'error', message: `无法启动 upmix-core：${spawnErr}` });
     });
     proc.on('close', (code, signal) => {
+      if (child === proc) child = null;
+      clearTimeout(killTimer); killTimer = null;
+      if (spawnFailed) {
+        // spawn 失败已经发过 error 事件；随后的 close(-2) 不再发覆盖性的 done/line
+        cancelled = false;
+        logLine(`run 结束 code=${code} signal=${signal || '-'} spawn-failed`);
+        return;
+      }
       if (buf.trim()) {
         logLine(`[core] ${buf.trim()}`);
         send({ type: 'line', text: buf.trim() });
+        buf = '';
       }
-      if (child === proc) child = null;
-      const wasCancelled = cancelled || !!signal;
+      const wasCancelled = cancelled; // 只有用户点停止才算取消；外部信号/OOM 走失败分支
       cancelled = false;
       logLine(`run 结束 code=${code} signal=${signal || '-'} cancelled=${wasCancelled}`);
       send({
@@ -392,16 +481,23 @@ function registerIpc() {
         signal: signal || null,
         cancelled: wasCancelled,
         message: wasCancelled ? '已取消。'
-          : (code === 0 ? '完成。' : (spawnErr ? `无法启动 upmix-core：${spawnErr}` : null)),
+          : (code === 0 ? '完成。' : (spawnErr ? `无法启动 upmix-core：${spawnErr}` : (signal ? `被信号 ${signal} 终止` : null))),
       });
     });
     return { ok: true, exe, args };
   });
 
   ipcMain.handle('upmix:cancel', () => {
-    if (!child) return { ok: false };
+    const proc = child;
+    if (!proc) return { ok: false };
     cancelled = true;
-    try { child.kill('SIGTERM'); } catch (e) { /* ignore */ }
+    try { proc.kill('SIGTERM'); } catch (e) { /* ignore */ }
+    // 3 秒还没退就升级 SIGKILL，免得卡死的子进程让界面永远停在“正在取消”
+    clearTimeout(killTimer);
+    killTimer = setTimeout(() => {
+      if (child === proc) { try { proc.kill('SIGKILL'); } catch (e) { /* ignore */ } }
+    }, 3000);
+    if (killTimer.unref) killTimer.unref();
     return { ok: true };
   });
 }
