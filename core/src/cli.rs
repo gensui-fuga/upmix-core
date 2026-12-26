@@ -391,9 +391,6 @@ fn run_batch(cli: &Cli, normalize: NormalizeMode, dir: &Path, t0: Instant) -> Re
         "batch done: {ok} ok, {failed} failed, {:.1} s total",
         t0.elapsed().as_secs_f64()
     );
-    if failed > 0 {
-        bail!("batch: {ok} ok, {failed} failed");
-    }
     Ok(())
 }
 
@@ -468,6 +465,9 @@ fn process_one(
         Ok(()) => {
             std::fs::rename(&tmp, out_path)
                 .with_context(|| format!("rename {} -> {}", tmp.display(), out_path.display()))?;
+            // 写临时文件时侧车歌词被拷成了临时名（.upmix-part-…lrc），改名后按最终名重拷并删掉临时 lrc。
+            crate::metadata::copy_sidecar_lyrics(out_path, input);
+            let _ = std::fs::remove_file(tmp.with_extension("lrc"));
             Ok(())
         }
         Err(e) => {

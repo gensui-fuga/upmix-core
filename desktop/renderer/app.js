@@ -855,6 +855,7 @@ async function startRun() {
   clearTimeout(state._hideTimer);
   state._lastOut = null;
   state._lastLine = null;
+  state._batch = null;
   updateRunButton();
   const prog = $('#progress');
   prog.hidden = false;
@@ -922,6 +923,8 @@ function bindRunEvents() {
       const t = String(ev.text || '').trim();
       const outM = t.match(/^\s*->\s+(.+?)\s+\(\d+ ch,\s*\d+ Hz,\s*\d+-bit\)/);
       if (outM) state._lastOut = outM[1];
+      const bm = t.match(/^batch done:\s*(\d+)\s+ok,\s*(\d+)\s+failed/);
+      if (bm) state._batch = { ok: Number(bm[1]), failed: Number(bm[2]) };
       if (t && !t.startsWith('@@upmix ')) state._lastLine = t;
       if (t.startsWith('@@upmix ')) {
         // 结构化进度：{"stage":"重混中","progress":0.42}
@@ -952,8 +955,14 @@ function bindRunEvents() {
       } else if (ev.code === 0) {
         prog.querySelector('#progress-fill').style.width = '100%';
         const out = state._lastOut;
+        const batch = state._batch;
         state._lastOut = null;
-        setStatus(out ? `完成：${out}` : (ev.message || '完成。'), 'ok');
+        state._batch = null;
+        if (batch && batch.failed > 0) {
+          setStatus(`完成：${batch.ok} 成功，${batch.failed} 失败 · 详细日志见设置 → 诊断日志`, batch.ok ? 'run' : 'err');
+        } else {
+          setStatus(out ? `完成：${out}` : (ev.message || '完成。'), 'ok');
+        }
         state._hideTimer = setTimeout(() => {
           if (state.running) return;
           prog.hidden = true; prog.querySelector('#progress-fill').style.width = '0%';
