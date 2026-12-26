@@ -562,25 +562,6 @@ pub fn inject_into_wav(path: &Path, source: Option<&Path>) -> Result<()> {
         return Ok(());
     }
 
-    // data chunk 若为奇数长度，RIFF 规定要补一个字节；hound 不补，我们补上，
-    // 否则后面的块会错位。
-    let mut need_pad = false;
-    {
-        let d = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-        if d.len() >= 12 {
-            let mut p = 12usize;
-            while p + 8 <= d.len() {
-                let id = &d[p..p + 4];
-                let sz = u32::from_le_bytes([d[p + 4], d[p + 5], d[p + 6], d[p + 7]]) as usize;
-                if id == b"data" {
-                    need_pad = sz % 2 == 1;
-                    break;
-                }
-                p += 8 + sz + (sz & 1);
-            }
-        }
-    }
-
     // 注意：不能用 append(true)。O_APPEND 下 seek 会被内核忽略，写完标签就再也
     // 回不到文件头去改 RIFF 的长度字段了。这里用读写方式打开，自己 seek 到末尾追加。
     let mut f = std::fs::OpenOptions::new()
@@ -593,6 +574,29 @@ pub fn inject_into_wav(path: &Path, source: Option<&Path>) -> Result<()> {
     // 只有标准 RIFF/WAVE 的长度字段在偏移 4（RF64 / WAVE64 不是这个布局）。
     let mut magic = [0u8; 4];
     let is_riff = f.read_exact(&mut magic).is_ok() && &magic == b"RIFF";
+
+    // data chunk 若为奇数长度，RIFF 规定要补一个字节；hound 不补，我们补上。
+    // 只读 chunk 头（seek 跳过 body），绝不把整份 WAV 读进内存判断奇偶。
+    let mut need_pad = false;
+    {
+        let file_len = f.metadata().map(|m| m.len()).unwrap_or(0);
+        let mut p: u64 = 12;
+        while p + 8 <= file_len {
+            if f.seek(SeekFrom::Start(p)).is_err() {
+                break;
+            }
+            let mut hdr = [0u8; 8];
+            if f.read_exact(&mut hdr).is_err() {
+                break;
+            }
+            let sz = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as u64;
+            if &hdr[0..4] == b"data" {
+                need_pad = sz % 2 == 1;
+                break;
+            }
+            p += 8 + sz + (sz & 1);
+        }
+    }
 
     f.seek(SeekFrom::End(0)).context("seeking to end of WAV")?;
     if need_pad {

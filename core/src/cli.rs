@@ -354,11 +354,10 @@ fn run_batch(cli: &Cli, normalize: NormalizeMode, dir: &Path, t0: Instant) -> Re
     }
     files.sort();
     if files.is_empty() {
-        eprintln!(
-            "{dir} 里没有找到音频文件（支持 flac/wav/mp3/m4a/ogg/opus 等）",
-            dir = dir.display()
+        bail!(
+            "{} 里没有找到音频文件（支持 flac/wav/mp3/m4a/ogg/opus 等；批量只扫顶层，不递归子目录）",
+            dir.display()
         );
-        return Ok(());
     }
     eprintln!("batch: {} file(s) in {}", files.len(), dir.display());
 
@@ -618,52 +617,71 @@ fn run_auto(
             )
         }
         None => {
-            // 内置离线引擎：读进来、非 44.1k 就先重采样，直接跑模型（不联网、不经文件）。
-            let src = crate::fileio::read_any(input)?;
-            let src_bits = src.bits_per_sample;
-            src_sr_hint = Some(src.sample_rate);
-            if !(4000..=768_000).contains(&src.sample_rate) {
-                bail!(
-                    "源采样率 {} Hz 超出支持范围（4000–768000）",
-                    src.sample_rate
-                );
-            }
-            let feed = if src.sample_rate == 44100 {
-                src
-            } else {
+            let stem_names = ["vocals.wav", "drums.wav", "bass.wav", "other.wav"];
+            if cli.stem_cache.is_some() && stem_names.iter().all(|n| tmp.join(n).exists()) {
+                // 显式 --stem-cache 且四轨 WAV 都在：复用上次结果，跳过模型（此前该参数对内置引擎无效）。
                 if !cli.quiet {
-                    eprintln!(
-                        "[auto] resampling {} Hz -> 44100 Hz for the model",
+                    eprintln!("[auto] reusing cached stems in {}", tmp.display());
+                }
+                emit_progress(cli, "复用 stems 缓存", Some(0.50));
+                let tag = |mut b: AudioBuffer| {
+                    b.bits_per_sample = src_bits_hint;
+                    b
+                };
+                (
+                    tag(wav::read(&tmp.join("vocals.wav"))?),
+                    tag(wav::read(&tmp.join("drums.wav"))?),
+                    tag(wav::read(&tmp.join("bass.wav"))?),
+                    tag(wav::read(&tmp.join("other.wav"))?),
+                )
+            } else {
+                // 内置离线引擎：读进来、非 44.1k 就先重采样，直接跑模型（不联网、不经文件）。
+                let src = crate::fileio::read_any(input)?;
+                let src_bits = src.bits_per_sample;
+                src_sr_hint = Some(src.sample_rate);
+                if !(4000..=768_000).contains(&src.sample_rate) {
+                    bail!(
+                        "源采样率 {} Hz 超出支持范围（4000–768000）",
                         src.sample_rate
                     );
                 }
-                resample(&src, 44100)
-            };
-            if feed.num_channels() < 2 {
-                bail!("input must be stereo for auto mode");
-            }
-            let s = crate::builtin_sep::separate(&feed)?;
-            if cli.keep_stems {
-                // 以前内置分支不写盘，却还会打印 “stems kept in …”。现在真的写出来。
-                for (name, b) in [
-                    ("vocals", &s.vocals),
-                    ("drums", &s.drums),
-                    ("bass", &s.bass),
-                    ("other", &s.other),
-                ] {
-                    let p = tmp.join(format!("{name}.wav"));
-                    write_any(&p, b, None)
-                        .with_context(|| format!("写 stems {} 失败", p.display()))?;
+                let feed = if src.sample_rate == 44100 {
+                    src
+                } else {
+                    if !cli.quiet {
+                        eprintln!(
+                            "[auto] resampling {} Hz -> 44100 Hz for the model",
+                            src.sample_rate
+                        );
+                    }
+                    resample(&src, 44100)
+                };
+                if feed.num_channels() < 2 {
+                    bail!("input must be stereo for auto mode");
                 }
+                let s = crate::builtin_sep::separate(&feed)?;
+                if cli.keep_stems || cli.stem_cache.is_some() {
+                    // 以前内置分支不写盘，却还会打印 “stems kept in …”。现在真的写出来。
+                    for (name, b) in [
+                        ("vocals", &s.vocals),
+                        ("drums", &s.drums),
+                        ("bass", &s.bass),
+                        ("other", &s.other),
+                    ] {
+                        let p = tmp.join(format!("{name}.wav"));
+                        write_any(&p, b, None)
+                            .with_context(|| format!("写 stems {} 失败", p.display()))?;
+                    }
+                }
+                emit_progress(cli, "路由 5.1", Some(0.72));
+                // 模型内部固定 44.1k/32bit。把“位深”标回源值，采样率后面再重采样回源；
+                // 否则 24bit/192k 的原文件会被降成 32bit/44.1k。
+                let tag = |mut b: AudioBuffer| {
+                    b.bits_per_sample = src_bits;
+                    b
+                };
+                (tag(s.vocals), tag(s.drums), tag(s.bass), tag(s.other))
             }
-            emit_progress(cli, "路由 5.1", Some(0.72));
-            // 模型内部固定 44.1k/32bit。把“位深”标回源值，采样率后面再重采样回源；
-            // 否则 24bit/192k 的原文件会被降成 32bit/44.1k。
-            let tag = |mut b: AudioBuffer| {
-                b.bits_per_sample = src_bits;
-                b
-            };
-            (tag(s.vocals), tag(s.drums), tag(s.bass), tag(s.other))
         }
     };
     let stem_sr = vocals.sample_rate;

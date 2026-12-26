@@ -197,6 +197,21 @@ pub fn separate(buf: &AudioBuffer) -> Result<StemAudio> {
         idx_of("other", 3),
     );
 
+    // 内存预警：整首 PCM 在内存里反复以 f32/f64 拷贝，30 分钟级输入会 OOM（Linux 上
+    // 通常是直接进程被杀）。先用 MemAvailable 估一下，不够就明确报错而不是被 OOM 干掉。
+    if let Some(avail) = available_mem_bytes() {
+        // 输入 f64(2×8) + f32 输入(2×4) + 四轨 f32(8×4) + 四轨 f64 输出(8×8) ≈ 120 B/帧
+        let est = (buf.num_frames() as u64).saturating_mul(120);
+        if est > avail.saturating_sub(avail / 5) {
+            anyhow::bail!(
+                "自动分离内存不足：{:.1} 分钟音频预计需要约 {:.1} GB，当前可用 {:.1} GB。请改用快速模式，或把音频分段处理。",
+                buf.num_frames() as f64 / 44100.0 / 60.0,
+                est as f64 / 1e9,
+                avail as f64 / 1e9
+            );
+        }
+    }
+
     let (src_l, src_r) = to_stereo_f32(buf);
     let n = src_l.len();
 
@@ -279,6 +294,18 @@ pub fn separate(buf: &AudioBuffer) -> Result<StemAudio> {
         bass: mk(it.next().unwrap(), it.next().unwrap()),
         other: mk(it.next().unwrap(), it.next().unwrap()),
     })
+}
+
+/// Linux 上读 /proc/meminfo 的 MemAvailable（字节）；其它平台返回 None（跳过检查）。
+fn available_mem_bytes() -> Option<u64> {
+    let txt = std::fs::read_to_string("/proc/meminfo").ok()?;
+    for line in txt.lines() {
+        if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+            return Some(kb * 1024);
+        }
+    }
+    None
 }
 
 #[cfg(test)]

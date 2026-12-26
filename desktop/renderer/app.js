@@ -47,6 +47,8 @@ const DEFAULTS = {
   format: 'flac',
   keepStems: false,
   selected: 0,
+  selectedPath: '',
+  manualFiles: [],
   fast: { lfeGain: -3, surGain: -3, surDelay: 12, vocal: 2, win: 4096 },
   auto: { vocalCenter: 1, vocalWidth: 0.3, drumCenter: 0.15, otherSurround: 0.6, lfeGain: -3, lfeHz: 150 },
   wallpaperPath: '',
@@ -757,6 +759,7 @@ function renderFiles() {
     row.addEventListener('click', () => {
       if (state.running) { toast('正在运行，完成后再切换文件'); return; }
       state.selected = i;
+      state.selectedPath = f.path;
       if (state.batch) { state.batch = false; renderSettingsControls(); }
       renderFiles();
       save();
@@ -780,22 +783,46 @@ function escapeHtml(s) {
   return String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
 
+let _refreshSeq = 0;
+function pickSelectedIndex(files, preferPath) {
+  if (!files.length) return null;
+  let idx = preferPath ? files.findIndex(f => f.path === preferPath) : -1;
+  if (idx < 0 && state.selected != null && state.selected < files.length) idx = state.selected;
+  return idx >= 0 ? idx : 0;
+}
+
 async function refreshFiles(silent = true) {
+  const seq = ++_refreshSeq;
+  const prefer = state.selectedPath || (state.files[state.selected] && state.files[state.selected].path) || '';
   if (api) {
+    let scanned;
     try {
-      const files = await api.listAudio(state.indir || await api.home());
-      state.files = files.map(p => ({ path: p, name: p.split(/[\\/]/).pop() }));
-      if (state.selected == null || state.selected >= state.files.length) state.selected = state.files.length ? 0 : null;
-      renderFiles();
-      if (!silent) toast(`找到 ${state.files.length} 首`);
+      const list = await api.listAudio(state.indir || await api.home());
+      if (seq !== _refreshSeq) return; // 过期结果：后面又发起了新刷新，丢掉旧的
+      scanned = list.map(p => ({ path: p, name: p.split(/[\\/]/).pop() }));
     } catch (e) {
-      state.files = [];
-      renderFiles();
+      if (seq !== _refreshSeq) return;
+      scanned = [];
       toast('读取文件夹失败：' + e.message);
     }
+    // 手动 +文件 加入的曲目持久保存；非批量模式 = 目录扫描 + 手动（去重）。批量模式只按文件夹。
+    const manual = Array.isArray(state.manualFiles) ? state.manualFiles : [];
+    const merged = scanned.slice();
+    if (!state.batch) {
+      for (const p of manual) {
+        if (!merged.some(f => f.path === p)) merged.push({ path: p, name: p.split(/[\\/]/).pop() });
+      }
+    }
+    state.files = merged;
+    state.selected = pickSelectedIndex(state.files, prefer);
+    state.selectedPath = state.selected != null ? state.files[state.selected].path : '';
+    renderFiles();
+    if (!silent) toast(`找到 ${state.files.length} 首`);
   } else {
+    if (seq !== _refreshSeq) return;
     state.files = SAMPLE_FILES.slice();
     state.selected = 0;
+    state.selectedPath = state.files[0]?.path || '';
     renderFiles();
   }
 }
@@ -999,10 +1026,10 @@ function setMode(mode) {
   $('#params-auto').hidden = mode !== 'auto';
   $('#mode-hint').textContent = mode === 'fast'
     ? '秒级完成 · 相位/相关性估计，人声居中、环绕包围感'
-    : '分离出 vocals / drums / bass / other 四轨再路由，质量更好；首次运行需准备模型';
+    : '分离出 vocals / drums / bass / other 四轨再路由，质量更好；需要 models/ 目录（发行包自带）';
   $('#param-hint').textContent = mode === 'fast'
     ? '快速模式：STFT 窗口越大越平滑（延迟也越高）；负 dB 为衰减。'
-    : '自动模式：路由在分离之后生效；内置引擎不缓存 stems（想复用可把 stems 保留下来）。';
+    : '自动模式：路由在分离之后生效；内置引擎默认不缓存 stems（勾选保留 stems 或给 --stem-cache 才写盘）。';
   updateRunButton();
   save();
   updateSegmented();
@@ -1039,7 +1066,7 @@ function bindSwitches() {
         if (v && !state.indir) { toast('先选择音乐文件夹，再打开批量'); return; }
         state.batch = v;
         // 批量 = 整个文件夹：打开时重扫目录（手动 +文件 加入的散文件不参与批量）
-        if (v) refreshFiles(true);
+        refreshFiles(true);
         renderFiles();
       },
     },
@@ -1237,6 +1264,9 @@ async function pickFiles() {
     for (const p of paths) {
       if (!state.files.some((f) => f.path === p)) {
         state.files.push({ path: p, name: p.split(/[\\/]/).pop() });
+        if (!Array.isArray(state.manualFiles)) state.manualFiles = [];
+        if (!state.manualFiles.includes(p)) state.manualFiles.push(p);
+        state.selectedPath = p;
         added++;
       }
     }
@@ -1380,6 +1410,8 @@ async function loadSettings() {
         if (!Array.isArray(state.cardPaths) || state.cardPaths.length !== 4) state.cardPaths = ['', '', '', ''];
         state.seeds = { wallpaper: null, cards: [null, null, null, null] };
         state.sizes = { wallpaper: null, cards: [null, null, null, null] };
+        if (!Array.isArray(state.manualFiles)) state.manualFiles = [];
+        if (typeof state.selectedPath !== 'string') state.selectedPath = '';
       }
       if (!state.indir) state.indir = await api.home();
     } catch (e) { /* defaults */ }
@@ -1429,6 +1461,13 @@ async function loadSettings() {
       } catch (e) { /* ignore */ }
     }
     try { state.files = (await api.listAudio(state.indir)).map(p => ({ path: p, name: p.split(/[\\/]/).pop() })); } catch (e) { state.files = []; }
+    if (!state.batch) {
+      for (const p of state.manualFiles) {
+        if (!state.files.some(f => f.path === p)) state.files.push({ path: p, name: p.split(/[\\/]/).pop() });
+      }
+    }
+    state.selected = pickSelectedIndex(state.files, state.selectedPath);
+    state.selectedPath = state.selected != null ? state.files[state.selected].path : '';
   } else {
     // preview params
     for (const k of ['theme', 'glass', 'mode', 'format', 'tab']) if (q.has(k)) state[k] = q.get(k);
@@ -1478,10 +1517,15 @@ function bindDnD() {
           for (const p of info.files) {
             if (!state.files.some((f) => f.path === p)) {
               state.files.push({ path: p, name: p.split(/[\\/]/).pop() });
+              if (!Array.isArray(state.manualFiles)) state.manualFiles = [];
+              if (!state.manualFiles.includes(p)) state.manualFiles.push(p);
               added++;
             }
           }
-          if (state.selected == null && state.files.length) state.selected = 0;
+          if (state.selected == null && state.files.length) {
+            state.selected = 0;
+            state.selectedPath = state.files[0].path;
+          }
           if (state.batch) { state.batch = false; renderSettingsControls(); }
           renderFiles();
           save();

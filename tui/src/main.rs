@@ -153,7 +153,20 @@ fn run_job(input: &std::path::Path, cfg: UpmixConfig, tx: Sender<Msg>) -> Result
         })
         .map_err(|e| e.to_string())?;
     let stem = input.file_stem().and_then(|s| s.to_str()).unwrap_or("track");
-    let out_path = input.with_file_name(format!("{stem}_5.1.flac"));
+    // 已存在同名输出就自动加 (2)(3)…，不静默覆盖上一次的结果。
+    let dir = input
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let mut out_path = dir.join(format!("{stem}_5.1.flac"));
+    let mut n = 2u32;
+    while out_path.exists() {
+        out_path = dir.join(format!("{stem} ({n})_5.1.flac"));
+        n += 1;
+        if n > 999 {
+            return Err("同名输出太多（>999），请先清理".into());
+        }
+    }
     upmix_core::fileio::write_any(&out_path, &out, Some(input)).map_err(|e| e.to_string())?;
     Ok(out_path)
 }
