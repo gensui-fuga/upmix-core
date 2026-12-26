@@ -328,6 +328,18 @@ fn run_batch(cli: &Cli, normalize: NormalizeMode, dir: &Path, t0: Instant) -> Re
             continue;
         }
         let ext = ext_of(&p);
+        // 和 GUI 目录扫描对齐：批量只收纯音频；视频/大容器（mp4/mka/ac3/dts/wma）与隐藏文件跳过
+        // （要处理这些请显式指定文件）。
+        if matches!(ext.as_str(), "mp4" | "mka" | "ac3" | "dts" | "wma") {
+            continue;
+        }
+        if p.file_name()
+            .and_then(|s| s.to_str())
+            .map(|s| s.starts_with('.'))
+            .unwrap_or(false)
+        {
+            continue;
+        }
         // 以前只放行 flac/wav，把 mp3/m4a/ogg 全挡在批量之外——和“所有格式都要
         // 有元数据”矛盾。现在用统一列表。
         if !crate::fileio::is_input_ext(&ext) {

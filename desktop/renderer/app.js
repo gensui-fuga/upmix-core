@@ -219,7 +219,9 @@ function applyTheme() {
   root.setProperty('--card-a', '1');
   root.setProperty('--frost-a', (0.62 * a).toFixed(3));
   root.setProperty('--dock-a', (state.glass === 'none' ? 0.95 : 0.56 * a + 0.04).toFixed(2));
-  root.setProperty('--glass-tint-a', (0.34 * a + 0.04).toFixed(3));
+  // 液态玻璃：表面色叠得越实，文字对比越稳（暗色主题尤其需要——浅色壁纸透上来会压对比）
+  const darkTheme = DARK_THEMES.has(state.theme);
+  root.setProperty('--glass-tint-a', ((darkTheme ? 0.42 : 0.30) * a + (darkTheme ? 0.18 : 0.10)).toFixed(3));
 
   // motion
   root.setProperty('--motion', state.reduceMotion ? '0.01' : String(state.speed));
@@ -517,6 +519,11 @@ function glassGL(canvas) {
   }
   st.texSharp = gl.createTexture();
   st.texBlur = gl.createTexture();
+  canvas.addEventListener('webglcontextlost', (e) => {
+    e.preventDefault();
+    glassDead = true;
+    document.documentElement.classList.add('glass-fallback');
+  });
   GLASS.gl.set(canvas, st);
   return st;
 }

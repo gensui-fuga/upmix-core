@@ -463,7 +463,7 @@ html:not([data-glass="liquid"]) .card .glass-canvas { display: none; }
 .btn.primary:hover:not(:disabled) { filter: brightness(1.05); transform: translateY(-1px); box-shadow: 0 16px 32px rgba(var(--accent-rgb), .38), inset 0 1px 0 rgba(255, 255, 255, .32); }
 .btn.primary:active:not(:disabled) { transform: scale(.985); }
 .btn.primary:disabled { opacity: .45; cursor: default; box-shadow: none; filter: saturate(.6); }
-.btn.primary.running { background: linear-gradient(180deg, #d9534f, #b3261e); }
+.btn.primary.running { background: linear-gradient(180deg, #c62828, #8f1d1d); color: #fff; }
 
 /* ---------- file list ---------- */
 .file-list {
@@ -741,3 +741,9 @@ html.glass-fallback[data-glass="liquid"] .card {
 }
 html.glass-fallback[data-glass="liquid"] .card .glass-canvas { display: none; }
 html.glass-fallback .card .glass-canvas { display: none; }
+
+/* 键盘焦点：统一可见的 2px accent 圈（个别主题原本的淡圈看不清） */
+:where(button, input, textarea, [role="switch"], [role="option"], a):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}

@@ -385,7 +385,7 @@ impl Upmixer {
                 self.cfg.lfe_high_hz
             );
         }
-        let n = input.num_frames();
+        let orig_n = input.num_frames();
         let win = self.cfg.win_size;
         let hop = win / 2;
         let bins = win / 2 + 1;
@@ -412,6 +412,22 @@ impl Upmixer {
             })
             .collect();
 
+        // STFT 边界补齐：Hann 分析+合成窗、hop=win/2 时，若第 0 帧从样本 0 开始，
+        // 开头 hop 个样本只被一帧覆盖（w² 从 0 爬升）→ 约 hop/sr 秒淡入，结尾同理。
+        // 前后各补一段零再处理，裁回后重叠-相加处处是常数增益。
+        let pad_front = hop;
+        let pad_back = win;
+        let n = orig_n + pad_front + pad_back;
+        let mut padded = AudioBuffer {
+            sample_rate: sr,
+            bits_per_sample: input.bits_per_sample,
+            data: vec![vec![0.0f64; n], vec![0.0f64; n]],
+        };
+        for ch in 0..2 {
+            padded.data[ch][pad_front..pad_front + orig_n].copy_from_slice(&input.data[ch]);
+        }
+        let input_p = &padded;
+
         // Interleaved output scratch: `out_il[s * N_OUT + ch]`. Each block owns a
         // contiguous sample range, so blocks can fill it in parallel (no locks).
         let mut out_il: Vec<f64> = vec![0.0f64; n * N_OUT];
@@ -437,16 +453,17 @@ impl Upmixer {
                 .for_each(|(k, chunk)| {
                     let s0 = bs + k * per;
                     let s1 = s0 + chunk.len() / N_OUT;
-                    process_range(input, &consts, win, hop, bins, n, s0, s1, chunk);
+                    process_range(input_p, &consts, win, hop, bins, n, s0, s1, chunk);
                 });
             progress((be + hop - 1) / hop, total_frames);
         }
 
         // De-interleave into planar channels for post-processing.
-        let mut data: Vec<Vec<f64>> = (0..N_OUT).map(|_| vec![0.0f64; n]).collect();
-        for s in 0..n {
+        let mut data: Vec<Vec<f64>> = (0..N_OUT).map(|_| vec![0.0f64; orig_n]).collect();
+        for s in 0..orig_n {
+            let ps = s + pad_front;
             for ch in 0..N_OUT {
-                data[ch][s] = out_il[s * N_OUT + ch];
+                data[ch][s] = out_il[ps * N_OUT + ch];
             }
         }
 

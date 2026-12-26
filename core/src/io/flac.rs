@@ -123,6 +123,12 @@ fn write_cli(path: &Path, buf: &AudioBuffer) -> Result<()> {
 pub fn write(path: &Path, buf: &AudioBuffer, source: Option<&Path>) -> Result<()> {
     buf.validate()?;
     // FLAC 的常见实现只稳到 24bit：32bit（尤其是浮点 WAV 源）先降到 24 再编。
+    if buf.bits_per_sample > 24 {
+        eprintln!(
+            "warning: FLAC 输出最高 24-bit（编码器上限）；{}bit 源会降为 24-bit（不是无损保留）",
+            buf.bits_per_sample
+        );
+    }
     let lowered;
     let buf = if buf.bits_per_sample > 24 {
         let mut b = buf.clone();

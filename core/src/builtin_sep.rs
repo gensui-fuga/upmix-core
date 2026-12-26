@@ -200,16 +200,15 @@ pub fn separate(buf: &AudioBuffer) -> Result<StemAudio> {
     let (src_l, src_r) = to_stereo_f32(buf);
     let n = src_l.len();
 
-    let mut out: [Vec<f32>; 8] = [
-        Vec::with_capacity(n),
-        Vec::with_capacity(n),
-        Vec::with_capacity(n),
-        Vec::with_capacity(n),
-        Vec::with_capacity(n),
-        Vec::with_capacity(n),
-        Vec::with_capacity(n),
-        Vec::with_capacity(n),
-    ];
+    let mut out: [Vec<f32>; 8] = std::array::from_fn(|_| vec![0f32; n]);
+    // 三角窗 + 重叠相加（hop = win/2）：相邻两窗权重和恒为 1。
+    // 旧代码每个窗口只取前 hop 个样本直接拼接（丢弃重叠、无交叉淡化）→ 每窗边界一次硬切。
+    let mut weight = vec![0f32; win.max(1)];
+    for (i, w) in weight.iter_mut().enumerate() {
+        let t = (i as f32 + 0.5) / (win as f32).max(1.0);
+        *w = 1.0 - (2.0 * t - 1.0).abs();
+    }
+    let mut wsum = vec![0f32; n];
 
     let mut left = vec![0f32; win];
     let mut right = vec![0f32; win];
@@ -235,16 +234,32 @@ pub fn separate(buf: &AudioBuffer) -> Result<StemAudio> {
             );
         }
         let t_out = window.shape()[2];
-        let copy = hop.min(t_out).min(n - pos);
+        let take = win.min(t_out).min(n - pos);
+        for i in 0..take {
+            wsum[pos + i] += weight[i];
+        }
         // window 的 shape 是 [stem, 声道, 时间]：声道 0 是 L、1 是 R。
-        // 两个声道都要取，不然下游会报 "stem 'xxx' must be stereo"。
         for (k, src_idx) in [vi, di, bi, oi].iter().enumerate() {
-            for i in 0..copy {
-                out[k * 2].push(window[(*src_idx, 0, i)]);
-                out[k * 2 + 1].push(window[(*src_idx, 1, i)]);
+            for i in 0..take {
+                let w = weight[i];
+                out[k * 2][pos + i] += w * window[(*src_idx, 0, i)];
+                out[k * 2 + 1][pos + i] += w * window[(*src_idx, 1, i)];
             }
         }
         pos += hop;
+    }
+    // 按权重和归一（中间恒为 1；只有首尾最后/最初半窗会 < 1）。
+    for (i, w) in wsum.iter().enumerate() {
+        if *w > 1e-6 {
+            let inv = 1.0 / *w;
+            for ch in out.iter_mut() {
+                ch[i] *= inv;
+            }
+        } else {
+            for ch in out.iter_mut() {
+                ch[i] = 0.0;
+            }
+        }
     }
 
     // 每个 stem 拼成双声道缓冲：data[0] = L，data[1] = R。
