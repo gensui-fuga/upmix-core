@@ -402,18 +402,23 @@ jobs:
           test -n "$GUI" && test -n "$LFF"
           chmod +x "$GUI" "$CORE" "$TUI" "$LFF"
           LDIR=$(dirname "$GUI")
+          # 旧 egui GUI 改名 legacy：2.x 起主 GUI 是 Electron 的 Upmix（upmix-desktop-*.tar.gz）
+          mv "$GUI" "$LDIR/upmix-gui-legacy"
           cp "$LFF" "$LDIR/ffmpeg"
           # 模型是平台无关的 ONNX，两个包共用同一份。
           MODELS=$(find upmix-linux -type d -name models | head -1)
           test -n "$MODELS"
           cp -r "$MODELS" "$LDIR/models"
           (cd "$LDIR" && tar czf "$GITHUB_WORKSPACE/upmix-core-linux-x86_64.tar.gz" \
-             upmix-gui upmix-core upmix-tui ffmpeg models)
+             upmix-gui-legacy upmix-core upmix-tui ffmpeg models)
 
           WEXES=$(find upmix-windows -type f -name '*.exe')
           WFF=$(find upmix-windows -type f -name 'ffmpeg.exe' | head -1)
-          WDIR=$(dirname "$(find upmix-windows -type f -name upmix-gui.exe | head -1)")
+          WGUI=$(find upmix-windows -type f -name 'upmix-gui.exe' | head -1)
+          WDIR=$(dirname "$WGUI")
           test -n "$WDIR" && test -n "$WFF"
+          # 同样把旧 egui GUI 改名 legacy（Windows 暂无 Electron 打包）
+          mv "$WGUI" "$WDIR/upmix-gui-legacy.exe"
           # ffmpeg.exe 在 artifact 根目录，不在 target/release 里，得手动放过去。
           cp "$WFF" "$WDIR/ffmpeg.exe"
           cp -r "$MODELS" "$WDIR/models"
