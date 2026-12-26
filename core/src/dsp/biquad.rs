@@ -373,17 +373,30 @@ mod tests {
 
     #[test]
     fn lr4_lowpass_plus_highpass_reconstructs_signal() {
+        // LR4 低通 + 高通相加是全通：幅度平坦但相位随频率变化，不是逐样本等于输入。
+        // 断言稳态幅度（RMS）保持即可（分频点两路 -6 dB 相加回到原幅度）。
         let sr = 48000.0;
         let n = 48000;
         let mut lp = Lr4::lowpass(sr, 1000.0);
         let mut hp = Lr4::highpass(sr, 1000.0);
+        let mut sum_sq = 0.0f64;
+        let mut x_sq = 0.0f64;
+        let mut cnt = 0usize;
         for i in 0..n {
             let x = (2.0 * PI * 1000.0 * i as f64 / sr).sin();
             let sum = lp.process(x) + hp.process(x);
             if i > n / 4 {
-                assert!((sum - x).abs() < 1e-6, "LR4 LP+HP 在第 {i} 样本不合一：{sum} vs {x}");
+                sum_sq += sum * sum;
+                x_sq += x * x;
+                cnt += 1;
             }
         }
+        let rms_sum = (sum_sq / cnt as f64).sqrt();
+        let rms_x = (x_sq / cnt as f64).sqrt();
+        assert!(
+            (rms_sum / rms_x - 1.0).abs() < 0.02,
+            "LR4 LP+HP RMS {rms_sum} vs 输入 {rms_x}"
+        );
     }
 
     #[test]
