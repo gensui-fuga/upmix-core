@@ -33,7 +33,6 @@ const SAMPLE_FILES = [
 const DEFAULTS = {
   theme: 'plain',
   glass: 'liquid',
-  liquid: 'standard',
   monet: true,
   monetWallpaper: true,
   monetCards: true,
@@ -172,7 +171,6 @@ function applyTheme() {
   const dark = DARK_THEMES.has(state.theme);
   html.dataset.theme = state.theme;
   html.dataset.glass = state.glass;
-  html.dataset.liquid = state.liquid;
 
   const root = html.style;
   let accent, onAccent, soft, softInk;
@@ -201,12 +199,10 @@ function applyTheme() {
 
   // glass transparency
   const a = state.cardAlpha / 100;
-  const glassA = state.glass === 'none' ? 1
-    : state.glass === 'frosted' ? 0.84 * a
-    : state.liquid === 'ultra' ? 0.72 * a : 0.82 * a;
-  root.setProperty('--card-a', glassA.toFixed(3));
-  root.setProperty('--dock-a', (state.glass === 'none' ? 0.9 : 0.7).toFixed(2));
-  root.setProperty('--lens-tint-a', (state.glass === 'liquid' ? (state.liquid === 'ultra' ? 0.56 : 0.66) * a + 0.06 : 0.5).toFixed(3));
+  root.setProperty('--card-a', '1');
+  root.setProperty('--frost-a', (0.62 * a).toFixed(3));
+  root.setProperty('--dock-a', (state.glass === 'none' ? 0.95 : 0.56 * a + 0.04).toFixed(2));
+  root.setProperty('--glass-tint-a', (0.34 * a + 0.04).toFixed(3));
 
   // motion
   root.setProperty('--motion', state.reduceMotion ? '0.01' : String(state.speed));
@@ -218,16 +214,118 @@ function applyTheme() {
   $('#monet-state').textContent = state.monet ? (effectiveSeed() ? '来自图片' : '默认') : '已关闭';
   // quick theme button icon
   $('#btn-quick-theme').innerHTML = `<span class="ms">${ICONS[dark ? 'light_mode' : 'dark_mode']}</span>`;
+  // 主题/取色变了 → 默认壁纸（也是液态玻璃折射的底）需要重画；用户自己设了壁纸就不动
+  if (!state.images.wallpaper) applyWallpaper();
+  scheduleGlass();
 }
 
 // ---------------------------------------------------------------------------
 // Wallpaper / card images
 // ---------------------------------------------------------------------------
+function hslCss(h, s, l, a) {
+  h = ((h % 1) + 1) % 1;
+  const hue2rgb = (p, q, t) => {
+    if (t < 0) t += 1; if (t > 1) t -= 1;
+    if (t < 1 / 6) return p + (q - p) * 6 * t;
+    if (t < 1 / 2) return q;
+    if (t < 2 / 3) return p + (q - p) * (2 / 3 - t) * 6;
+    return p;
+  };
+  const q = l < 0.5 ? l * (1 + s) : l + s - l * s, p = 2 * l - q;
+  const r = Math.round(hue2rgb(p, q, h + 1 / 3) * 255);
+  const g = Math.round(hue2rgb(p, q, h) * 255);
+  const b = Math.round(hue2rgb(p, q, h - 1 / 3) * 255);
+  return `rgba(${r},${g},${b},${a})`;
+}
+
+// 每个主题的程序化壁纸（Material You Bloom 风：大面积柔光色块 + 细颗粒）。
+// 它同时是三档玻璃的「底」——没有可被模糊/折射的图案，玻璃档位就看不出来。
+let _wallCache = { key: '', url: '' };
+function defaultWallpaperURL() {
+  const cs = getComputedStyle(document.documentElement);
+  const accent = cs.getPropertyValue('--accent').trim() || '#0B57D0';
+  const key = `${state.theme}|${accent}|${DARK_THEMES.has(state.theme) ? 'd' : 'l'}`;
+  if (_wallCache.key === key) return _wallCache.url;
+  const dark = DARK_THEMES.has(state.theme);
+  const W = 750, H = 1334;
+  const c = document.createElement('canvas');
+  c.width = W; c.height = H;
+  const g = c.getContext('2d');
+  const [ar, ag, ab] = hexToRgb(accent);
+  const [hue, sat] = rgbToHsl(ar, ag, ab);
+  const hs = Math.min(0.85, Math.max(0.45, sat));
+
+  g.fillStyle = dark ? '#101218' : '#f2f0ec';
+  g.fillRect(0, 0, W, H);
+
+  // 第一层：大面柔光
+  const glows = [
+    [0.84, 0.10, 0.60, 0.00, hs, dark ? 0.56 : 0.74, 0.70],
+    [0.08, 0.36, 0.50, 0.10, hs * 0.9, dark ? 0.50 : 0.80, 0.60],
+    [0.34, 0.90, 0.55, -0.09, hs, dark ? 0.48 : 0.70, 0.62],
+  ];
+  for (const [bx, by, br, dh, bs, bl, ba] of glows) {
+    g.filter = `blur(${Math.round(W * 0.11)}px)`;
+    g.fillStyle = hslCss(hue + dh, bs, bl, ba);
+    g.beginPath();
+    g.arc(bx * W, by * H, br * W, 0, Math.PI * 2);
+    g.fill();
+  }
+  g.filter = 'none';
+  // 第二层：清晰几何（大圆 / 圆环 / 斜带）。没有锐利边缘，磨砂与折射在截图上看不出差别。
+  g.fillStyle = hslCss(hue, hs, dark ? 0.60 : 0.68, 0.42);
+  g.beginPath(); g.arc(W * 0.82, H * 0.14, W * 0.36, 0, Math.PI * 2); g.fill();
+  g.strokeStyle = hslCss(hue + 0.04, hs, dark ? 0.76 : 0.52, 0.55);
+  g.lineWidth = W * 0.030;
+  g.beginPath(); g.arc(W * 0.82, H * 0.14, W * 0.235, 0, Math.PI * 2); g.stroke();
+  g.fillStyle = hslCss(hue - 0.08, hs * 0.9, dark ? 0.52 : 0.76, 0.38);
+  g.save(); g.translate(W * 0.5, H * 0.60); g.rotate(-Math.PI / 5.5); g.fillRect(-W, -W * 0.075, W * 2, W * 0.15); g.restore();
+  g.fillStyle = hslCss(hue + 0.10, hs, dark ? 0.62 : 0.66, 0.30);
+  g.save(); g.translate(W * 0.45, H * 0.72); g.rotate(Math.PI / 4.6); g.fillRect(-W, -W * 0.042, W * 2, W * 0.084); g.restore();
+  g.strokeStyle = hslCss(hue + 0.03, hs, dark ? 0.70 : 0.58, 0.60);
+  g.lineWidth = W * 0.032;
+  g.beginPath(); g.arc(W * 0.14, H * 0.86, W * 0.31, 0, Math.PI * 2); g.stroke();
+  g.fillStyle = hslCss(hue - 0.02, hs, dark ? 0.56 : 0.72, 0.36);
+  g.beginPath(); g.arc(W * 0.14, H * 0.86, W * 0.16, 0, Math.PI * 2); g.fill();
+  g.fillStyle = hslCss(hue + 0.06, hs, dark ? 0.80 : 0.98, 0.30);
+  g.beginPath(); g.arc(W * 0.66, H * 0.44, W * 0.055, 0, Math.PI * 2); g.fill();
+  g.beginPath(); g.arc(W * 0.30, H * 0.24, W * 0.040, 0, Math.PI * 2); g.fill();
+  g.beginPath(); g.arc(W * 0.90, H * 0.55, W * 0.048, 0, Math.PI * 2); g.fill();
+  // 细斜纹 + 小圆点：给磨砂/折射足够的高频细节（否则平滑渐变上看不出 glass 差异）
+  g.strokeStyle = dark ? 'rgba(255,255,255,0.075)' : 'rgba(0,0,0,0.055)';
+  g.lineWidth = 2;
+  g.beginPath();
+  for (let x = -H; x < W; x += 24) { g.moveTo(x, 0); g.lineTo(x + H * 0.5, H); }
+  g.stroke();
+  g.fillStyle = dark ? 'rgba(255,255,255,0.16)' : 'rgba(0,0,0,0.10)';
+  for (let yy = 40, row = 0; yy < H; yy += 86, row++) {
+    for (let xx = (row % 2 ? 44 : 12); xx < W; xx += 88) {
+      g.beginPath(); g.arc(xx, yy, 2.8, 0, Math.PI * 2); g.fill();
+    }
+  }
+  // 细颗粒（纸感的低对比噪点）
+  for (let i = 0; i < 2600; i++) {
+    const x = (i * 1973.13) % W, y = (i * 3571.77) % H;
+    g.fillStyle = dark ? 'rgba(255,255,255,0.022)' : 'rgba(0,0,0,0.020)';
+    g.fillRect(x, y, 1.4, 1.4);
+  }
+  const url = c.toDataURL('image/jpeg', 0.9);
+  _wallCache = { key, url };
+  return url;
+}
+
 function applyWallpaper() {
-  const wp = state.images.wallpaper;
+  const custom = state.images.wallpaper;
+  let src = custom;
+  if (!src) {
+    src = defaultWallpaperURL();
+    state.defaultWall = src;
+  } else {
+    state.defaultWall = null;
+  }
   const el = $('#wallpaper');
-  if (wp) {
-    el.style.backgroundImage = `url("${wp}")`;
+  if (src) {
+    el.style.backgroundImage = `url("${src}")`;
     el.style.backgroundSize = 'cover';
     el.style.backgroundPosition = 'center';
   } else {
@@ -235,8 +333,8 @@ function applyWallpaper() {
     el.style.backgroundSize = '';
     el.style.backgroundPosition = '';
   }
-  $('#wallpaper-name').textContent = state.wallpaperPath ? state.wallpaperPath.split('/').pop() : (wp ? '自定义图片' : '渐变（默认）');
-  updateThumb('wallpaper', wp);
+  updateThumb('wallpaper', custom);
+  scheduleGlass();
 }
 
 function updateThumb(kind, url) {
@@ -245,7 +343,7 @@ function updateThumb(kind, url) {
   el.style.backgroundImage = url ? `url("${url}")` : '';
   const nameEl = kind === 'wallpaper' ? $('#wallpaper-name') : $(`#card-name-${kind}`);
   if (kind !== 'wallpaper' && nameEl) nameEl.textContent = url ? (state.cardPaths[kind].split('/').pop() || '自定义图片') : '未设置';
-  if (kind === 'wallpaper' && nameEl) nameEl.textContent = url ? (state.wallpaperPath ? state.wallpaperPath.split('/').pop() : '自定义图片') : '渐变（默认）';
+  if (kind === 'wallpaper' && nameEl) nameEl.textContent = url ? (state.wallpaperPath ? state.wallpaperPath.split('/').pop() : '自定义图片') : '主题壁纸（默认）';
 }
 
 function applyCardImages() {
@@ -278,124 +376,260 @@ function applyCardImages() {
 }
 
 // ---------------------------------------------------------------------------
-// Liquid lens layers (mirror of wallpaper with SVG displacement refraction)
+// 液态玻璃（FlClash ultra 配方）：WebGL 画布 = 圆角 bevel 折射 + 色散 + rim 高光 + 发丝线
+// 光学参数取自 prism_ui LiquidGlassStyle：bevel 20dp / refraction 60dp /
+// saturation 1.5-2.1 / rim 0.28-0.6 / rimWidth 1.2dp / dispersion 6.5 / haze 0.72 + hazeBlur 15.6dp
 // ---------------------------------------------------------------------------
-function coverSize(iw, ih, vw, vh) {
-  const s = Math.max(vw / iw, vh / ih);
-  return { w: iw * s, h: ih * s };
+const GLASS = { raf: 0, tex: new Map(), gl: new WeakMap(), warned: false };
+
+const GLASS_VS = `
+attribute vec2 a_pos;
+varying vec2 v_pos;
+void main() {
+  v_pos = vec2(a_pos.x * 0.5 + 0.5, 0.5 - a_pos.y * 0.5); // y 向下，与 DOM 坐标一致
+  gl_Position = vec4(a_pos, 0.0, 1.0);
+}`;
+
+const GLASS_FS = `
+precision highp float;
+varying vec2 v_pos;
+uniform sampler2D u_tex;    // 背景原图（sharp 份额）
+uniform sampler2D u_blur;   // 预模糊图（haze）
+uniform vec2 u_size;        // 卡片 CSS 尺寸
+uniform vec2 u_origin;      // 卡片左上角在视口中的位置
+uniform vec3 u_wall;        // 背景 cover 在视口中的 offsetX / offsetY / scale
+uniform vec2 u_texSize;     // 背景图原始尺寸
+uniform vec4 u_shape;       // 圆角, bevel, refraction, dispersion
+uniform vec4 u_tint;        // 表面着色 rgba
+uniform vec4 u_opt;         // saturation, brightness, rim, hairline
+uniform float u_haze;       // 模糊份额
+
+float sdRound(vec2 p, vec2 half, float r) {
+  vec2 q = abs(p) - half + r;
+  return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+}
+vec2 nRound(vec2 p, vec2 half, float r) {
+  vec2 q = abs(p) - half + r;
+  if (q.x > 0.0 && q.y > 0.0) return normalize(sign(p) * q);
+  if (q.x > q.y) return vec2(sign(p.x), 0.0);
+  return vec2(0.0, sign(p.y));
+}
+vec2 uvAt(vec2 pagePoint) { return (pagePoint - u_wall.xy) / u_wall.z / u_texSize; }
+
+void main() {
+  vec2 p = v_pos * u_size;
+  vec2 half = u_size * 0.5;
+  vec2 c = p - half;
+  float r = min(u_shape.x, min(half.x, half.y));
+  float dist = sdRound(c, half, r);
+  float inset = -dist;
+  vec2 n = nRound(c, half, r);
+
+  float bevel = min(u_shape.y, min(half.x, half.y) * 0.5);
+  float rise = 1.0 - clamp(inset / bevel, 0.0, 1.0);
+  // 圆弧剖面 bevel：越靠边越陡，把外侧内容挤进边缘
+  float depth = min(u_shape.z, min(half.x, half.y)) * (1.0 - sqrt(max(0.0, 1.0 - rise * rise)));
+  vec2 shift = -n * depth;
+  vec2 pageP = u_origin + p + shift;
+  vec2 uv = uvAt(pageP);
+
+  vec3 sharp = texture2D(u_tex, uv).rgb;
+  vec3 haze = texture2D(u_blur, uv).rgb;
+  vec3 col = mix(sharp, haze, u_haze);
+  float lum = dot(col, vec3(0.2126, 0.7152, 0.0722));
+  col = mix(vec3(lum), col, u_opt.x) * u_opt.y;
+
+  // 色散：R/B 沿法线镜像方向错开（只在 bevel 带内）
+  float partMask = (1.0 - smoothstep(0.0, bevel * 1.8, inset)) * smoothstep(0.0, 1.5, inset);
+  vec2 part = n.yx * 0.5 * u_shape.w * partMask * (0.6 + 0.4 * abs(n.y));
+  vec2 uvR = uvAt(pageP + part);
+  vec2 uvB = uvAt(pageP - part);
+  col.r = mix(texture2D(u_blur, uvR).r, col.r, 0.15);
+  col.b = mix(texture2D(u_blur, uvB).b, col.b, 0.15);
+
+  // 表面 tint
+  col = mix(col, u_tint.rgb, u_tint.a);
+
+  // rim 高光（顶/底，1.3dp 内淡出）
+  float up = clamp(-n.y, 0.0, 1.0);
+  float down = clamp(n.y, 0.0, 1.0);
+  float hl = (up + down) * (1.0 - smoothstep(0.0, 2.4, inset)) * u_opt.z;
+  col += vec3(hl * 0.55);
+
+  // 最外暗线 + 发丝白线
+  float line = (1.0 - smoothstep(0.0, 1.2, inset)) * 0.16;
+  col *= 1.0 - line;
+  float hair = (1.0 - smoothstep(0.0, 1.0, inset)) * u_opt.w;
+  col = mix(col, vec3(1.0), hair * 0.35);
+
+  float aa = smoothstep(0.8, -0.8, dist);
+  gl_FragColor = vec4(col, aa);
+}`;
+
+function glassGL(canvas) {
+  let st = GLASS.gl.get(canvas);
+  if (st) return st;
+  const gl = canvas.getContext('webgl', { alpha: true, premultipliedAlpha: false, antialias: false });
+  if (!gl) { GLASS.warned = true; return null; }
+  const compile = (type, src) => {
+    const s = gl.createShader(type);
+    gl.shaderSource(s, src); gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
+      if (!GLASS.warned) { GLASS.warned = true; console.warn('[glass] shader:', gl.getShaderInfoLog(s)); }
+      return null;
+    }
+    return s;
+  };
+  const vs = compile(gl.VERTEX_SHADER, GLASS_VS), fs = compile(gl.FRAGMENT_SHADER, GLASS_FS);
+  if (!vs || !fs) return null;
+  const pro = gl.createProgram();
+  gl.attachShader(pro, vs); gl.attachShader(pro, fs); gl.linkProgram(pro);
+  if (!gl.getProgramParameter(pro, gl.LINK_STATUS)) {
+    if (!GLASS.warned) { GLASS.warned = true; console.warn('[glass] link:', gl.getProgramInfoLog(pro)); }
+    return null;
+  }
+  const buf = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+  st = { gl, pro, buf, loc: {}, aPos: gl.getAttribLocation(pro, 'a_pos') };
+  for (const n of ['u_tex', 'u_blur', 'u_size', 'u_origin', 'u_wall', 'u_texSize', 'u_shape', 'u_tint', 'u_opt', 'u_haze']) {
+    st.loc[n] = gl.getUniformLocation(pro, n);
+  }
+  st.texSharp = gl.createTexture();
+  st.texBlur = gl.createTexture();
+  GLASS.gl.set(canvas, st);
+  return st;
 }
 
-function lensLayerFor(card) {
-  let lens = card.querySelector(':scope > .lens');
-  if (!lens) {
-    lens = document.createElement('div');
-    lens.className = 'lens';
-    lens.innerHTML = '<div class="lens-bg"></div><div class="lens-tint"></div><div class="lens-top"></div>';
-    card.prepend(lens);
+function glassUpload(gl, tex, source) {
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
+}
+
+/** 背景源 → { img, blur, w, h }。blur 用 canvas 2D filter 预模糊（对应 FlClash hazeBlur 15.6dp）。 */
+function glassBundle(src) {
+  if (GLASS.tex.has(src)) return GLASS.tex.get(src);
+  const p = (async () => {
+    const img = await loadImage(src);
+    const w = img.naturalWidth || img.width, h = img.naturalHeight || img.height;
+    const b = document.createElement('canvas');
+    b.width = w; b.height = h;
+    const g = b.getContext('2d');
+    const rad = Math.max(6, Math.round(Math.min(w, h) * 0.024)); // ≈15.6/750*1000 口径
+    g.filter = `blur(${rad}px)`;
+    g.drawImage(img, 0, 0, w, h);
+    g.filter = 'none';
+    return { img, blur: b, w, h };
+  })();
+  GLASS.tex.set(src, p);
+  return p;
+}
+
+async function renderGlassCard(card, cardIndex) {
+  if (state.glass !== 'liquid') return;
+  let canvas = card.querySelector(':scope > .glass-canvas');
+  if (!canvas) return;
+  if (!card.offsetWidth || !card.offsetHeight) return;
+  let rect = card.getBoundingClientRect();
+  if (rect.bottom < -40 || rect.top > window.innerHeight + 40) return;
+
+  const img = cardIndex >= 0 ? state.images.cards[cardIndex] : null;
+  const src = img || state.images.wallpaper || state.defaultWall;
+  if (!src) return;
+  let bundle;
+  try { bundle = await glassBundle(src); } catch (e) { return; }
+
+  canvas = card.querySelector(':scope > .glass-canvas');
+  if (!canvas || state.glass !== 'liquid') return;
+  rect = card.getBoundingClientRect();
+  const w = card.offsetWidth, h = card.offsetHeight;
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  const cw = Math.round(w * dpr), ch = Math.round(h * dpr);
+  if (canvas.width !== cw || canvas.height !== ch) { canvas.width = cw; canvas.height = ch; }
+  const st = glassGL(canvas);
+  if (!st) return;
+  const gl = st.gl;
+  if (st.src !== src) {
+    glassUpload(gl, st.texSharp, bundle.img);
+    glassUpload(gl, st.texBlur, bundle.blur);
+    st.src = src;
   }
-  return lens;
+
+  // cover 映射（视口 for 壁纸；卡片 rect for 卡片自己的图片）
+  let offX, offY, scale;
+  if (img) {
+    scale = Math.max(w / bundle.w, h / bundle.h);
+    offX = rect.left + (w - bundle.w * scale) / 2;
+    offY = rect.top + (h - bundle.h * scale) / 2;
+  } else {
+    const vw = window.innerWidth, vh = window.innerHeight;
+    scale = Math.max(vw / bundle.w, vh / bundle.h);
+    offX = (vw - bundle.w * scale) / 2;
+    offY = (vh - bundle.h * scale) / 2;
+  }
+  const cs = getComputedStyle(card);
+  const radius = parseFloat(cs.borderTopLeftRadius) || 26;
+  const rs = getComputedStyle(document.documentElement);
+  const surf = rs.getPropertyValue('--surface-rgb').split(',').map(v => parseFloat(v) / 255);
+  const tintA = parseFloat(rs.getPropertyValue('--glass-tint-a')) || 0.42;
+
+  gl.viewport(0, 0, cw, ch);
+  gl.clearColor(0, 0, 0, 0);
+  gl.clear(gl.COLOR_BUFFER_BIT);
+  gl.useProgram(st.pro);
+  gl.bindBuffer(gl.ARRAY_BUFFER, st.buf);
+  gl.enableVertexAttribArray(st.aPos);
+  gl.vertexAttribPointer(st.aPos, 2, gl.FLOAT, false, 0, 0);
+
+  gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, st.texSharp);
+  gl.uniform1i(st.loc.u_tex, 0);
+  gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, st.texBlur);
+  gl.uniform1i(st.loc.u_blur, 1);
+  gl.uniform2f(st.loc.u_size, w, h);
+  gl.uniform2f(st.loc.u_origin, rect.left, rect.top);
+  gl.uniform3f(st.loc.u_wall, offX, offY, scale);
+  gl.uniform2f(st.loc.u_texSize, bundle.w, bundle.h);
+  // 圆角, bevel 22, refraction 70, dispersion 6.5（prism_ui: refraction 60 / bevel 20 / lens dispersion 6.5）
+  gl.uniform4f(st.loc.u_shape, radius, 22, 70, 6.5);
+  gl.uniform4f(st.loc.u_tint, surf[0] || 1, surf[1] || 1, surf[2] || 1, tintA);
+  // saturation 2.05, brightness 1.03, rim 0.55, hairline 0.40
+  gl.uniform4f(st.loc.u_opt, 2.05, 1.03, 0.55, 0.40);
+  // FlClash regular 的 blur 只有 2.5dp，主体是清晰的；haze 只留一点
+  gl.uniform1f(st.loc.u_haze, 0.10);
+  gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 }
 
 function applyGlassLayers() {
-  CARD_IDS.forEach((id, i) => {
-    const card = document.getElementById(id);
-    if (!card) return;
-    const img = state.images.cards[i];
-    const wall = state.images.wallpaper;
-    const wantLens = state.glass === 'liquid' && (img || wall);
-    card.classList.toggle('has-lens', wantLens);
-    card.classList.toggle('fallback-blur', state.glass === 'liquid' && !wantLens);
-    if (wantLens) {
-      const lens = lensLayerFor(card);
-      const bg = lens.querySelector('.lens-bg');
-      bg.style.backgroundImage = `url("${img || wall}")`;
+  $$('.card > .lens').forEach((el) => el.remove());
+  $$('.card').forEach((card) => {
+    let canvas = card.querySelector(':scope > .glass-canvas');
+    if (state.glass === 'liquid') {
+      if (!canvas) {
+        canvas = document.createElement('canvas');
+        canvas.className = 'glass-canvas';
+        canvas.setAttribute('aria-hidden', 'true');
+        card.prepend(canvas);
+      }
     }
   });
-  updateLenses();
+  scheduleGlass();
 }
 
-let lensRaf = 0;
-function scheduleLenses() {
-  if (lensRaf) return;
-  lensRaf = requestAnimationFrame(() => { lensRaf = 0; updateLenses(); });
-}
-
-function updateLenses() {
-  const vw = window.innerWidth, vh = window.innerHeight;
-  CARD_IDS.forEach((id, i) => {
-    const card = document.getElementById(id);
-    if (!card || !card.classList.contains('has-lens')) return;
-    const lens = card.querySelector(':scope > .lens');
-    if (!lens) return;
-    const bg = lens.querySelector('.lens-bg');
-    const img = state.images.cards[i];
-    if (img) {
-      // 卡片自己的图片：铺满卡片（cover），不随滚动移动
-      bg.style.backgroundSize = 'cover';
-      bg.style.backgroundPosition = 'center';
-      bg.style.backgroundPositionX = '50%';
-      return;
-    }
-    const w = state.sizes.wallpaper;
-    if (!w) return;
-    const r = card.getBoundingClientRect();
-    const cs = coverSize(w.w, w.h, vw, vh);
-    const offX = (vw - cs.w) / 2, offY = (vh - cs.h) / 2;
-    // lens 覆盖卡片 border-box（inset:-1px），左上角在 r.left-1, r.top-1
-    bg.style.backgroundSize = `${cs.w}px ${cs.h}px`;
-    bg.style.backgroundPosition = `${offX - (r.left - 1)}px ${offY - (r.top - 1)}px`;
+function renderGlassAll() {
+  if (state.glass !== 'liquid') return;
+  $$('.view.is-active .card').forEach((card) => {
+    const idx = CARD_IDS.indexOf(card.id);
+    renderGlassCard(card, idx);
   });
 }
 
-// SVG filter defs（lens displacement map 由 canvas 生成）
-function buildLensMap(strength) {
-  const n = 256;
-  const c = document.createElement('canvas');
-  c.width = n; c.height = n;
-  const ctx = c.getContext('2d');
-  const im = ctx.createImageData(n, n);
-  for (let y = 0; y < n; y++) {
-    for (let x = 0; x < n; x++) {
-      const nx = (x / (n - 1)) * 2 - 1;
-      const ny = (y / (n - 1)) * 2 - 1;
-      const r = Math.hypot(nx, ny);
-      const edge = Math.max(0, Math.min(1, (r - 0.42) / 0.58));
-      const k = edge * edge * strength;
-      let dx = 0, dy = 0;
-      const rr = Math.max(r, 1e-6);
-      // bevel 采样朝向边缘（向内收）→ 形成透镜放大
-      dx = -(nx / rr) * k;
-      dy = -(ny / rr) * k;
-      const R = Math.max(0, Math.min(255, 128 + dx * 127));
-      const G = Math.max(0, Math.min(255, 128 + dy * 127));
-      const B = 128;
-      const o = (y * n + x) * 4;
-      im.data[o] = R; im.data[o + 1] = G; im.data[o + 2] = B; im.data[o + 3] = 255;
-    }
-  }
-  ctx.putImageData(im, 0, 0);
-  return c.toDataURL('image/png');
-}
-
-function installSvgFilters() {
-  const map = buildLensMap(1);
-  const mapStrong = buildLensMap(1);
-  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-  svg.setAttribute('width', '0'); svg.setAttribute('height', '0');
-  svg.style.position = 'absolute'; svg.setAttribute('aria-hidden', 'true');
-  svg.innerHTML = `<defs>
-    <filter id="liquid-refraction" x="-2%" y="-2%" width="104%" height="104%" color-interpolation-filters="sRGB">
-      <feImage href="${map}" preserveAspectRatio="none" result="map"/>
-      <feDisplacementMap in="SourceGraphic" in2="map" scale="26" xChannelSelector="R" yChannelSelector="G" result="disp"/>
-      <feGaussianBlur in="disp" stdDeviation="0.6"/>
-    </filter>
-    <filter id="liquid-refraction-strong" x="-2%" y="-2%" width="104%" height="104%" color-interpolation-filters="sRGB">
-      <feImage href="${mapStrong}" preserveAspectRatio="none" result="map"/>
-      <feDisplacementMap in="SourceGraphic" in2="map" scale="44" xChannelSelector="R" yChannelSelector="G" result="disp"/>
-      <feGaussianBlur in="disp" stdDeviation="1.1"/>
-    </filter>
-  </defs>`;
-  document.body.appendChild(svg);
+function scheduleGlass() {
+  if (GLASS.raf) return;
+  GLASS.raf = requestAnimationFrame(() => { GLASS.raf = 0; renderGlassAll(); });
 }
 
 // ---------------------------------------------------------------------------
@@ -794,8 +1028,6 @@ function renderThemeGrid() {
 function renderSettingsControls() {
   // glass
   $$('#seg-glass button').forEach(b => b.classList.toggle('on', b.dataset.glass === state.glass));
-  $$('#liquid-extra button').forEach(b => b.classList.toggle('on', b.dataset.liquid === state.liquid));
-  $('#liquid-extra').classList.toggle('hide', state.glass !== 'liquid');
   // monet sources
   $$('#monet-sources button').forEach(b => {
     const on = b.dataset.src === 'wallpaper' ? state.monetWallpaper : state.monetCards;
@@ -827,10 +1059,6 @@ function renderSettingsControls() {
 function bindSettings() {
   $$('#seg-glass button').forEach(b => b.addEventListener('click', () => {
     state.glass = b.dataset.glass;
-    applyTheme(); applyCardImages(); renderSettingsControls(); save();
-  }));
-  $$('#liquid-extra button').forEach(b => b.addEventListener('click', () => {
-    state.liquid = b.dataset.liquid;
     applyTheme(); applyCardImages(); renderSettingsControls(); save();
   }));
   $$('#monet-sources button').forEach(b => b.addEventListener('click', () => {
@@ -1077,7 +1305,7 @@ async function loadSettings() {
     try { state.files = (await api.listAudio(state.indir)).map(p => ({ path: p, name: p.split(/[\\/]/).pop() })); } catch (e) { state.files = []; }
   } else {
     // preview params
-    for (const k of ['theme', 'glass', 'liquid', 'mode', 'format', 'tab']) if (q.has(k)) state[k] = q.get(k);
+    for (const k of ['theme', 'glass', 'mode', 'format', 'tab']) if (q.has(k)) state[k] = q.get(k);
     if (q.has('monet')) state.monet = q.get('monet') !== '0';
     if (q.has('alpha')) state.cardAlpha = Number(q.get('alpha'));
     if (q.has('reduce')) state.reduceMotion = q.get('reduce') === '1';
@@ -1164,7 +1392,6 @@ async function init() {
   }
   // icons
   $$('[data-icon]').forEach(el => { el.textContent = ICONS[el.dataset.icon] || ICONS.help_outline; });
-  installSvgFilters();
   setupSpringVars();
   bindPointerShine();
 
@@ -1197,10 +1424,10 @@ async function init() {
   else { $$('.view').forEach(v => v.classList.toggle('is-active', v.id === 'view-mix')); moveDockIndicator(); }
 
   // events
-  window.addEventListener('resize', () => { scheduleLenses(); moveDockIndicator(); });
-  $('.views').addEventListener('scroll', scheduleLenses, { passive: true });
-  document.fonts.ready.then(() => { scheduleLenses(); moveDockIndicator(); updateSegmented(); });
-  setTimeout(() => { scheduleLenses(); moveDockIndicator(); }, 250);
+  window.addEventListener('resize', () => { scheduleGlass(); moveDockIndicator(); });
+  $('.views').addEventListener('scroll', scheduleGlass, { passive: true });
+  document.fonts.ready.then(() => { scheduleGlass(); moveDockIndicator(); updateSegmented(); });
+  setTimeout(() => { scheduleGlass(); moveDockIndicator(); }, 250);
   // 快捷键：Ctrl+1/2/3 切页
   window.addEventListener('keydown', (e) => {
     if (e.ctrlKey && ['1', '2', '3'].includes(e.key)) {

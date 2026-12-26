@@ -171,14 +171,11 @@
         <article class="card">
           <div class="card-head"><h2>玻璃材质</h2></div>
           <div class="segmented" id="seg-glass" role="tablist">
-            <button data-glass="none">无</button>
-            <button data-glass="frosted">毛玻璃</button>
+            <button data-glass="none">无玻璃</button>
+            <button data-glass="frosted">磨砂玻璃</button>
             <button data-glass="liquid" class="on">液态玻璃</button>
           </div>
-          <div class="chips" id="liquid-extra">
-            <button data-liquid="standard">标准</button><button data-liquid="ultra">极致</button>
-          </div>
-          <p class="hint">毛玻璃：<code>backdrop-filter: blur + saturate</code> 真背景模糊；液态玻璃：再加 SVG 位移折射、边缘镜面高光、顶部高光带与悬浮双层阴影。</p>
+          <p class="hint">无玻璃：不透明实色；磨砂玻璃：Google 风大半径背景模糊（<code>backdrop-filter: blur(32px) saturate(185%)</code>）+ 半透明色 + 白描边；液态玻璃：FlClash ultra——圆角 bevel 折射（60px 深度 / 20px 宽）、色散、rim 高光、发丝线与 haze 预模糊。</p>
         </article>
 
         <article class="card">

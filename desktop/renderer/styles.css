@@ -254,7 +254,7 @@ html[data-theme="neon"] .btn.primary {
     radial-gradient(760px 560px at -10% 2%, rgba(var(--accent-rgb), .13), transparent 58%),
     radial-gradient(820px 560px at 50% 116%, rgba(var(--accent-rgb), .11), transparent 60%),
     linear-gradient(180deg, rgba(var(--surface-rgb), .5), rgba(var(--surface-rgb), 0) 42%);
-  transform: scale(1.03);
+  transform: none;
   transition: opacity var(--dur-mid) var(--ease);
 }
 #veil { position: fixed; inset: 0; z-index: 1; background: var(--veil); }
@@ -352,44 +352,39 @@ html[data-theme="neon"] .btn.primary {
 .card:hover { transform: translateY(-3px); box-shadow: var(--shadow-float); }
 .card:active { transform: translateY(-1px) scale(.997); }
 
-/* glass modes */
-html[data-glass="none"] .card { -webkit-backdrop-filter: none; backdrop-filter: none; }
+/* glass modes —— 无玻璃 / 磨砂玻璃(Google) / 液态玻璃(FlClash ultra) */
+html[data-glass="none"] .card {
+  background: rgb(var(--surface-rgb));
+  -webkit-backdrop-filter: none; backdrop-filter: none;
+  border-color: var(--outline);
+  box-shadow: var(--shadow-lift);
+}
 html[data-glass="frosted"] .card {
-  -webkit-backdrop-filter: blur(var(--blur)) saturate(165%);
-  backdrop-filter: blur(var(--blur)) saturate(165%);
-  border-color: rgba(255, 255, 255, .45);
+  background: rgba(var(--surface-rgb), var(--frost-a, .62));
+  -webkit-backdrop-filter: blur(32px) saturate(185%) brightness(1.05);
+  backdrop-filter: blur(32px) saturate(185%) brightness(1.05);
+  border-color: rgba(255, 255, 255, .55);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .55), 0 10px 28px rgba(0, 0, 0, .10), 0 2px 6px rgba(0, 0, 0, .05);
+}
+html[data-glass="frosted"] .card:hover {
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .55), 0 16px 36px rgba(0, 0, 0, .14), 0 2px 6px rgba(0, 0, 0, .06);
 }
 html[data-glass="liquid"] .card {
-  border-color: rgba(255, 255, 255, .62);
-  box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, .85),
-    inset 0 -1px 0 rgba(255, 255, 255, .18),
-    inset 1px 0 0 rgba(255, 255, 255, .30),
-    var(--shadow-lift);
-}
-html[data-glass="liquid"] .card.has-lens {
   background: transparent;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .85), inset 0 -1px 0 rgba(255, 255, 255, .18),
-    inset 1px 0 0 rgba(255, 255, 255, .30), var(--shadow-float);
-}
-html[data-glass="liquid"] .card.fallback-blur {
-  -webkit-backdrop-filter: blur(18px) saturate(170%);
-  backdrop-filter: blur(18px) saturate(170%);
-}
-html[data-glass="liquid"] .card::before {
-  content: ""; position: absolute; left: 0; top: 0; right: 0; height: 54px; pointer-events: none;
-  background: linear-gradient(180deg, rgba(255, 255, 255, .55) 0%, rgba(255, 255, 255, .12) 45%, rgba(255, 255, 255, 0) 100%);
-  border-radius: var(--card-radius) var(--card-radius) 0 0;
-  z-index: 0;
-}
-html[data-glass="liquid"] .card > :not(.lens):not(.card-bg):not(.card-scrim) { position: relative; z-index: 1; }
-html[data-glass="liquid"][data-liquid="ultra"] .card {
-  border-color: rgba(255, 255, 255, .72);
+  border-color: rgba(255, 255, 255, .28);
+  box-shadow: var(--shadow-float), inset 0 0 0 1px rgba(255, 255, 255, .05);
 }
 html[data-glass="liquid"] .card::after {
-  content: ""; position: absolute; inset: 0; border-radius: inherit; pointer-events: none; z-index: 0;
-  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, .18), inset 0 20px 30px -24px rgba(255, 255, 255, .55);
+  content: ""; position: absolute; inset: 0; z-index: 2; pointer-events: none; border-radius: inherit;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .85), inset 0 2px 8px rgba(255, 255, 255, .22),
+    inset 0 -1px 0 rgba(255, 255, 255, .16), inset 0 0 0 1px rgba(255, 255, 255, .14);
 }
+html[data-glass="liquid"] .card > :not(.glass-canvas):not(.card-bg):not(.card-scrim) { position: relative; z-index: 1; }
+.card .glass-canvas {
+  position: absolute; inset: 0; width: 100%; height: 100%; display: block; z-index: 0;
+  border-radius: inherit; pointer-events: none;
+}
+html:not([data-glass="liquid"]) .card .glass-canvas { display: none; }
 
 /* per-card custom image */
 .card .card-bg {
@@ -401,35 +396,8 @@ html[data-glass="liquid"] .card::after {
   position: absolute; inset: 0; z-index: 0; pointer-events: none; border-radius: inherit;
   background: linear-gradient(180deg, rgba(var(--surface-rgb), var(--scrim-a, .72)) 0%, rgba(var(--surface-rgb), var(--scrim-b, .82)) 100%);
 }
-.card.has-image > :not(.card-bg):not(.card-scrim):not(.lens) { position: relative; z-index: 1; }
+.card.has-image > :not(.card-bg):not(.card-scrim):not(.glass-canvas) { position: relative; z-index: 1; }
 .card.has-image::after { z-index: 1; }
-
-/* ---------- liquid lens（真实折射的镜像层） ---------- */
-.card .lens {
-  position: absolute; inset: -1px; z-index: 0; border-radius: inherit; overflow: hidden; pointer-events: none;
-}
-.card .lens-bg {
-  position: absolute; left: 0; top: 0; width: 100%; height: 100%;
-  background-repeat: no-repeat;
-  will-change: background-position;
-}
-.card.has-lens .lens-bg {
-  filter: url(#liquid-refraction) blur(3px) saturate(1.22) brightness(1.03);
-}
-html[data-liquid="ultra"] .card.has-lens .lens-bg {
-  filter: url(#liquid-refraction-strong) blur(4.5px) saturate(1.3) brightness(1.05);
-}
-.card .lens-tint {
-  position: absolute; inset: 0;
-  background: rgba(var(--surface-rgb), var(--lens-tint-a, .58));
-}
-.card .lens-top {
-  position: absolute; inset: 0;
-  background:
-    radial-gradient(220px 130px at var(--mx, 50%) var(--my, 0%), rgba(255, 255, 255, .36), transparent 64%),
-    linear-gradient(180deg, rgba(255, 255, 255, .55) 0%, rgba(255, 255, 255, .06) 22%, transparent 44%),
-    linear-gradient(120deg, rgba(255, 120, 220, .08) 0%, transparent 28%, transparent 72%, rgba(80, 200, 255, .10) 100%);
-}
 
 .card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 10px; }
 .card-head h2 { margin: 0; font-size: 15.5px; font-weight: 700; display: flex; align-items: center; gap: 7px; letter-spacing: .01em; }
@@ -740,4 +708,26 @@ body.dragging::after {
   content: "松手添加文件"; position: fixed; inset: 10px; z-index: 60; border-radius: 24px;
   border: 2px dashed var(--accent); background: var(--accent-soft); color: var(--accent-soft-ink);
   display: grid; place-items: center; font-size: 16px; font-weight: 700; pointer-events: none;
+}
+
+/* ---------- dock：三档玻璃（无 / 磨砂 Google / 液态 FlClash） ---------- */
+html[data-glass="none"] .dock {
+  background: rgb(var(--surface-rgb));
+  -webkit-backdrop-filter: none; backdrop-filter: none;
+  border-color: var(--outline);
+}
+html[data-glass="frosted"] .dock {
+  background: rgba(var(--surface-rgb), .58);
+  -webkit-backdrop-filter: blur(32px) saturate(185%) brightness(1.05);
+  backdrop-filter: blur(32px) saturate(185%) brightness(1.05);
+  border-color: rgba(255, 255, 255, .55);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .60), 0 10px 30px rgba(0, 0, 0, .14);
+}
+html[data-glass="liquid"] .dock {
+  background: rgba(var(--surface-rgb), .30);
+  -webkit-backdrop-filter: blur(14px) saturate(195%) brightness(1.03);
+  backdrop-filter: blur(14px) saturate(195%) brightness(1.03);
+  border-color: rgba(255, 255, 255, .42);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .65), inset 0 -1px 0 rgba(255, 255, 255, .12),
+    0 12px 32px rgba(0, 0, 0, .20);
 }

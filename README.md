@@ -36,7 +36,7 @@
 ![六个主题](/docs/desktop-themes.jpg)
 
 - **六套主题**：和纸 / 素白 / 千禧 / 梦核 / 墨夜 / 霓虹，各自有独立的背景材质、光效和描边，不只是换强调色
-- **玻璃三档**：无 / 毛玻璃（真实 `backdrop-filter` blur + saturate）/ 液态玻璃（壁纸镜像层 + SVG `feDisplacementMap` 位移折射，标准 / 极致）
+- **玻璃三档**：无玻璃（不透明实色）/ 磨砂玻璃（Google 风 `backdrop-filter: blur(32px) saturate(185%)` + 半透明表面 + 白描边）/ 液态玻璃（FlClash ultra 配方：WebGL 画布做 22px 圆角 bevel 折射、深度 70px 位移、6.5 色散、rim 高光与发丝线）
 - **莫奈取色**：壁纸或任意卡片图片取种子色 → Material Color Utilities 生成整套 M3 色板（primary / container / surface），可切亮暗
 - **卡片**：四张卡片各自可换背景图；液态玻璃下图片走折射镜片，悬浮立体阴影 + 鼠标跟随高光
 - **动效**：M3 Expressive 级弹簧（JS 解阻尼振子 → CSS `linear()`）：分段控件滑块指示器、底部 dock 胶囊、卡片/文件行错峰入场、开关弹簧、按钮按压弹性、页面切换模糊淡入、进度条流动
