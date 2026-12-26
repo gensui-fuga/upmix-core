@@ -5,7 +5,7 @@ use crate::io::pcm::AudioBuffer;
 /// 把 `buf` 重采样到 `target_sr`。采样率相同或空输入直接原样返回。
 pub fn resample(buf: &AudioBuffer, target_sr: u32) -> AudioBuffer {
     let src_sr = buf.sample_rate;
-    if src_sr == target_sr || src_sr == 0 || buf.data.is_empty() {
+    if src_sr == target_sr || src_sr == 0 || target_sr == 0 || buf.data.is_empty() {
         return buf.clone();
     }
     let ratio = target_sr as f64 / src_sr as f64;

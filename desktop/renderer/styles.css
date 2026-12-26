@@ -731,3 +731,13 @@ html[data-glass="liquid"] .dock {
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, .65), inset 0 -1px 0 rgba(255, 255, 255, .12),
     0 12px 32px rgba(0, 0, 0, .20);
 }
+
+/* WebGL 不可用/着色器编译失败 → 液态档退回近似毛玻璃（至少不是空白） */
+html.glass-fallback[data-glass="liquid"] .card {
+  background: rgba(var(--surface-rgb), .5);
+  -webkit-backdrop-filter: blur(20px) saturate(185%);
+  backdrop-filter: blur(20px) saturate(185%);
+  border-color: rgba(255, 255, 255, .45);
+}
+html.glass-fallback[data-glass="liquid"] .card .glass-canvas { display: none; }
+html.glass-fallback .card .glass-canvas { display: none; }

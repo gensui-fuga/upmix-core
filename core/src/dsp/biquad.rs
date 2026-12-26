@@ -160,6 +160,10 @@ pub struct AllpassChain {
 
 impl AllpassChain {
     pub fn new(sample_rate: f64, freqs: &[f64]) -> Self {
+        // 非法采样率（0/负/NaN）会让 allpass1 的 tan 系数变 NaN，整条链路全静音/NaN。
+        if !(sample_rate.is_finite() && sample_rate > 0.0) {
+            return Self { stages: Vec::new() };
+        }
         Self {
             stages: freqs.iter().map(|&f| Biquad::allpass1(sample_rate, f)).collect(),
         }

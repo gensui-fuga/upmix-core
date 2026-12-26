@@ -184,6 +184,47 @@ pub fn run() -> Result<()> {
             cli.win_size
         );
     }
+    if cli.batch.is_some() {
+        if cli.input.is_some() {
+            bail!("--batch 与位置参数 INPUT 不能同时给（批量只处理 --batch 目录）");
+        }
+        if cli.output.is_some() {
+            bail!("--batch 与 --output 不能同时给（批量输出用 --outdir）");
+        }
+    }
+    if !cli.lfe_gain_db.is_finite()
+        || !cli.surround_gain_db.is_finite()
+        || !cli.vocal_boost_db.is_finite()
+        || !cli.lfe_high_hz.is_finite()
+        || !cli.surround_delay_ms.is_finite()
+        || !cli.surround_low_hz.is_finite()
+    {
+        bail!("fast 模式数值参数必须是有限数（不能是 NaN / Inf）");
+    }
+    if !(-60.0..=24.0).contains(&cli.lfe_gain_db) || !(-60.0..=24.0).contains(&cli.surround_gain_db) {
+        bail!("--lfe-gain-db / --surround-gain-db 需在 -60..=24 dB");
+    }
+    if !(-24.0..=24.0).contains(&cli.vocal_boost_db) {
+        bail!("--vocal-boost-db 需在 -24..=24 dB");
+    }
+    if !(20.0..=20000.0).contains(&cli.lfe_high_hz) || !(20.0..=20000.0).contains(&cli.surround_low_hz) {
+        bail!("--lfe-high-hz / --surround-low-hz 需在 20..=20000 Hz");
+    }
+    if !(0.0..=200.0).contains(&cli.surround_delay_ms) {
+        bail!("--surround-delay-ms 需在 0..=200 ms");
+    }
+    for (name, v, lo, hi) in [
+        ("--vocal-center", cli.vocal_center, 0.0, 2.0),
+        ("--vocal-width", cli.vocal_width, 0.0, 1.0),
+        ("--drum-center", cli.drum_center, 0.0, 1.0),
+        ("--other-surround", cli.other_surround, 0.0, 2.0),
+        ("--auto-lfe-gain-db", cli.auto_lfe_gain_db, -60.0, 24.0),
+        ("--auto-lfe-hz", cli.auto_lfe_hz, 20.0, 20000.0),
+    ] {
+        if !v.is_finite() || v < lo || v > hi {
+            bail!("{name} 需在 {lo}..={hi} 之间（当前 {v}）");
+        }
+    }
     // 后端选择：只接受已知 id，并且要求当前构建/本机真的可行——否则宁可现在
     // 报错，也不要等到推理中途吃一个 "Failed to activate forced execution
     // provider"。
@@ -204,6 +245,12 @@ pub fn run() -> Result<()> {
             .output
             .clone()
             .unwrap_or_else(|| default_output(&input, cli.outdir.as_deref(), &cli.format));
+        if same_file_path(&input, &out) {
+            bail!(
+                "输出路径与输入相同，会覆盖源文件：{}（用 --output 或 --outdir 换个位置）",
+                out.display()
+            );
+        }
         process_one(&cli, normalize, &input, &out, true, t0)?;
         Ok(())
     } else {
@@ -255,6 +302,21 @@ fn unique_output(
     out
 }
 
+/// 两个路径是否指向同一个文件（存在就 canonicalize；输出还不存在就 canonicalize 父目录拼文件名）。
+fn same_file_path(a: &Path, b: &Path) -> bool {
+    fn canon(p: &Path) -> Option<PathBuf> {
+        if let Ok(c) = p.canonicalize() {
+            return Some(c);
+        }
+        let parent = p.parent().filter(|s| !s.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        Some(parent.canonicalize().ok()?.join(p.file_name()?))
+    }
+    match (canon(a), canon(b)) {
+        (Some(x), Some(y)) => x == y,
+        _ => a == b,
+    }
+}
+
 fn run_batch(cli: &Cli, normalize: NormalizeMode, dir: &Path, t0: Instant) -> Result<()> {
     let mut files: Vec<PathBuf> = Vec::new();
     for e in std::fs::read_dir(dir)
@@ -290,11 +352,21 @@ fn run_batch(cli: &Cli, normalize: NormalizeMode, dir: &Path, t0: Instant) -> Re
 
     let mut ok = 0usize;
     let mut failed = 0usize;
+    // --skip-existing 只跳过「批处理开始前就已经存在」的输出。
+    // 不能在处理每个文件时现查 exists()：同 stem 的 song.flac 刚写过 song_5.1.flac，
+    // 轮到 song.wav 时就会把这份「本批刚写出的」误当成旧文件跳过。
+    let pre_existing: Vec<bool> = files
+        .iter()
+        .map(|input| {
+            cli.skip_existing
+                && default_output(input, cli.outdir.as_deref(), &cli.format).exists()
+        })
+        .collect();
     // 本批已经定下的输出路径（去重 + 防止 skip-existing 被后续同名文件覆盖）。
     let mut used: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
     for (i, input) in files.iter().enumerate() {
         let base = default_output(input, cli.outdir.as_deref(), &cli.format);
-        if cli.skip_existing && base.exists() {
+        if pre_existing[i] {
             // 记进 used：后面的 song.wav 即使要走 (2) 也不能回头覆盖这个已存在的 base。
             used.insert(base.clone());
             eprintln!(
@@ -319,6 +391,9 @@ fn run_batch(cli: &Cli, normalize: NormalizeMode, dir: &Path, t0: Instant) -> Re
         "batch done: {ok} ok, {failed} failed, {:.1} s total",
         t0.elapsed().as_secs_f64()
     );
+    if failed > 0 {
+        bail!("batch: {ok} ok, {failed} failed");
+    }
     Ok(())
 }
 
@@ -378,10 +453,27 @@ fn process_one(
     if let Some(parent) = out_path.parent() {
         std::fs::create_dir_all(parent).ok();
     }
-    match cli.mode.as_str() {
-        "fast" => run_fast(cli, normalize, input, out_path, verbose, t0),
-        "auto" => run_auto(cli, input, out_path, verbose, t0),
+    // 先写同目录临时文件再 rename：中途失败/被取消不会留下半截成品，也不会碰坏已有的同名输出。
+    let name = out_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("output");
+    let tmp = out_path.with_file_name(format!(".upmix-part-{}-{}", std::process::id(), name));
+    let res = match cli.mode.as_str() {
+        "fast" => run_fast(cli, normalize, input, &tmp, out_path, verbose, t0),
+        "auto" => run_auto(cli, input, &tmp, out_path, verbose, t0),
         _ => unreachable!(),
+    };
+    match res {
+        Ok(()) => {
+            std::fs::rename(&tmp, out_path)
+                .with_context(|| format!("rename {} -> {}", tmp.display(), out_path.display()))?;
+            Ok(())
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(e)
+        }
     }
 }
 
@@ -392,6 +484,7 @@ fn run_fast(
     normalize: NormalizeMode,
     input: &Path,
     out_path: &Path,
+    report_path: &Path,
     verbose: bool,
     t0: Instant,
 ) -> Result<()> {
@@ -431,17 +524,33 @@ fn run_fast(
     write_any(out_path, &output, Some(input))?;
     emit_progress(cli, "完成", Some(1.0));
     if verbose || !cli.quiet {
-        report(out_path, &output, t0);
+        report(report_path, &output, t0);
     }
     Ok(())
 }
 
 // ---------------------------------------------------------------- auto mode
 
-fn run_auto(cli: &Cli, input: &Path, out_path: &Path, verbose: bool, t0: Instant) -> Result<()> {
-    let tmp = cli.stem_cache.clone().unwrap_or_else(|| {
+fn run_auto(
+    cli: &Cli,
+    input: &Path,
+    out_path: &Path,
+    report_path: &Path,
+    verbose: bool,
+    t0: Instant,
+) -> Result<()> {
+    let base_tmp = cli.stem_cache.clone().unwrap_or_else(|| {
         std::env::temp_dir().join(format!("upmix-stems-{}", std::process::id()))
     });
+    // 每个输入单独一个子目录（路径哈希）：同批多个文件、同名不同路径、同 stem 不同扩展名
+    // 都不能共用同一份 stems/缓存。
+    let tmp = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        input.to_string_lossy().hash(&mut h);
+        let stem = input.file_stem().and_then(|s| s.to_str()).unwrap_or("track");
+        base_tmp.join(format!("{}-{:016x}", stem, h.finish()))
+    };
     std::fs::create_dir_all(&tmp).ok();
     emit_progress(cli, "读取音频", Some(0.02));
 
@@ -471,7 +580,15 @@ fn run_auto(cli: &Cli, input: &Path, out_path: &Path, verbose: bool, t0: Instant
         }
         None
     };
-    emit_progress(cli, "分离中", Some(0.10));
+    emit_progress(
+        cli,
+        if cli.external_demucs {
+            "外挂 demucs 分离中…"
+        } else {
+            "内置模型分离中（推理较慢，进度条暂为不确定态）"
+        },
+        None,
+    );
 
     let (vocals, drums, bass, other) = match wanted {
         Some(dir) => {
@@ -493,6 +610,12 @@ fn run_auto(cli: &Cli, input: &Path, out_path: &Path, verbose: bool, t0: Instant
             let src = crate::fileio::read_any(input)?;
             let src_bits = src.bits_per_sample;
             src_sr_hint = Some(src.sample_rate);
+            if !(4000..=768_000).contains(&src.sample_rate) {
+                bail!(
+                    "源采样率 {} Hz 超出支持范围（4000–768000）",
+                    src.sample_rate
+                );
+            }
             let feed = if src.sample_rate == 44100 {
                 src
             } else {
@@ -534,6 +657,9 @@ fn run_auto(cli: &Cli, input: &Path, out_path: &Path, verbose: bool, t0: Instant
     let stem_sr = vocals.sample_rate;
     let bits = vocals.bits_per_sample;
     let src_sr = src_sr_hint.filter(|&r| r > 0).unwrap_or(stem_sr);
+    if !(4000..=768_000).contains(&src_sr) {
+        bail!("源采样率 {src_sr} Hz 超出支持范围（4000–768000）");
+    }
 
     let stems = crate::auto::Stems {
         sample_rate: stem_sr,
@@ -581,6 +707,7 @@ fn run_auto(cli: &Cli, input: &Path, out_path: &Path, verbose: bool, t0: Instant
 
     if cli.stem_cache.is_none() && !cli.keep_stems {
         let _ = std::fs::remove_dir_all(&tmp);
+        let _ = std::fs::remove_dir(&base_tmp);
     }
     // `--keep-stems` 以前只把四轨留在临时目录里、一个字都不说，用户根本
     // 不知道东西在哪。留在哪个目录必须打出来。
@@ -588,7 +715,7 @@ fn run_auto(cli: &Cli, input: &Path, out_path: &Path, verbose: bool, t0: Instant
         eprintln!("[auto] stems kept in {}", tmp.display());
     }
     if verbose || !cli.quiet {
-        report(out_path, &mixed, t0);
+        report(report_path, &mixed, t0);
     }
     Ok(())
 }

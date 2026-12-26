@@ -1,7 +1,7 @@
 // Upmix Desktop — Electron main process
 // Serves the renderer over a custom app:// scheme (ES modules need a real origin),
 // persists settings to userData, and drives the Rust `upmix-core` CLI as a child process.
-const { app, BrowserWindow, ipcMain, dialog, protocol, net, Menu } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, protocol, net, Menu, shell } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const fsp = fs.promises;
@@ -19,6 +19,47 @@ const IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'webp', 'bmp', 'gif', 'avif'])
 const APP_DIR = __dirname;
 let child = null;
 let cancelled = false;
+
+// ---------------------------------------------------------------------------
+// 日志：userData/logs/upmix-<时间戳>.log（主进程 + upmix-core 的 stdout/stderr 全录）
+// ---------------------------------------------------------------------------
+let logFile = null;
+function ensureLogFile() {
+  if (logFile) return logFile;
+  try {
+    const dir = path.join(app.getPath('userData'), 'logs');
+    fs.mkdirSync(dir, { recursive: true });
+    const d = new Date();
+    const p2 = (n) => String(n).padStart(2, '0');
+    const stamp = `${d.getFullYear()}${p2(d.getMonth() + 1)}${p2(d.getDate())}-${p2(d.getHours())}${p2(d.getMinutes())}${p2(d.getSeconds())}`;
+    logFile = path.join(dir, `upmix-${stamp}.log`);
+    // 只保留最近 20 份日志
+    try {
+      const old = fs.readdirSync(dir).filter((f) => f.startsWith('upmix-') && f.endsWith('.log')).sort();
+      for (const f of old.slice(0, Math.max(0, old.length - 20))) {
+        try { fs.unlinkSync(path.join(dir, f)); } catch (e) { /* ignore */ }
+      }
+    } catch (e) { /* ignore */ }
+  } catch (e) { logFile = null; }
+  return logFile;
+}
+function logLine(msg) {
+  const line = `[${new Date().toISOString()}] ${msg}`;
+  const f = ensureLogFile();
+  if (f) { try { fs.appendFileSync(f, line + '\n', 'utf8'); } catch (e) { /* ignore */ } }
+  try { console.log(line); } catch (e) { /* ignore */ }
+}
+
+const gotLock = app.requestSingleInstanceLock();
+if (!gotLock) {
+  // 已有实例在跑：交给那个实例去 focus，自身直接退出
+  app.quit();
+} else {
+  app.on('second-instance', () => {
+    const w = BrowserWindow.getAllWindows()[0];
+    if (w) { if (w.isMinimized()) w.restore(); w.show(); w.focus(); }
+  });
+}
 
 protocol.registerSchemesAsPrivileged([
   { scheme: 'app', privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true, corsEnabled: true } },
@@ -49,7 +90,9 @@ function createWindow() {
 }
 
 app.whenReady().then(() => {
+  if (!gotLock) return;
   Menu.setApplicationMenu(null);
+  logLine(`Upmix Desktop 启动 core=${corePath()} userData=${app.getPath('userData')} log=${ensureLogFile()}`);
 
   protocol.handle('app', (request) => {
     try {
@@ -92,19 +135,39 @@ function settingsPath() {
 }
 
 async function readSettings() {
+  const p = settingsPath();
   try {
-    return JSON.parse(await fsp.readFile(settingsPath(), 'utf8'));
+    const txt = await fsp.readFile(p, 'utf8');
+    try {
+      return JSON.parse(txt);
+    } catch (e) {
+      // 坏 JSON：别静默覆盖掉现场，先备份
+      const bak = `${p}.corrupt-${Date.now()}`;
+      try { await fsp.rename(p, bak); } catch (e2) { /* ignore */ }
+      logLine(`settings.json 解析失败，已备份到 ${bak}: ${e.message}`);
+      return null;
+    }
   } catch (e) {
+    if (e && e.code !== 'ENOENT') logLine(`读取 settings 失败: ${e.message}`);
     return null;
   }
 }
 
 async function writeSettings(s) {
+  if (!s || typeof s !== 'object' || Array.isArray(s)) {
+    return { ok: false, error: '设置不是对象' };
+  }
+  const p = settingsPath();
+  const tmp = `${p}.tmp-${process.pid}`;
   try {
-    await fsp.mkdir(path.dirname(settingsPath()), { recursive: true });
-    await fsp.writeFile(settingsPath(), JSON.stringify(s, null, 2), 'utf8');
+    await fsp.mkdir(path.dirname(p), { recursive: true });
+    // 原子写：先写临时文件再 rename，写一半崩溃不会截断原文件
+    await fsp.writeFile(tmp, JSON.stringify(s, null, 2), { encoding: 'utf8', mode: 0o600 });
+    await fsp.rename(tmp, p);
     return { ok: true };
   } catch (e) {
+    try { await fsp.unlink(tmp); } catch (e2) { /* ignore */ }
+    logLine(`写 settings 失败: ${e.message}`);
     return { ok: false, error: String(e.message || e) };
   }
 }
@@ -112,21 +175,23 @@ async function writeSettings(s) {
 // ---------------------------------------------------------------------------
 // filesystem helpers
 // ---------------------------------------------------------------------------
-async function walkAudio(dir, depth, out) {
+// 只扫目录顶层，规则与 CLI --batch 对齐（不递归）；符号链接也跟随一次 stat。
+async function walkAudio(dir, _depth, out) {
   let entries;
   try { entries = await fsp.readdir(dir, { withFileTypes: true }); } catch (e) { return; }
   entries.sort((a, b) => a.name.localeCompare(b.name));
   for (const ent of entries) {
     if (ent.name.startsWith('.')) continue;
     const full = path.join(dir, ent.name);
-    if (ent.isDirectory()) {
-      if (depth > 0) await walkAudio(full, depth - 1, out);
-    } else if (ent.isFile()) {
-      const ext = path.extname(ent.name).slice(1).toLowerCase();
-      // 跳过自己产出的 5.1 成品（避免批量把 6 声道成品再混一遍）
-      const stem = ent.name.replace(/\.[^.]+$/, '');
-      if (AUDIO_EXTS.has(ext) && !SCAN_SKIP.has(ext) && !stem.endsWith('_5.1')) out.push(full);
+    let isFile = ent.isFile();
+    if (ent.isSymbolicLink()) {
+      try { isFile = (await fsp.stat(full)).isFile(); } catch (e) { isFile = false; }
     }
+    if (!isFile) continue;
+    const ext = path.extname(ent.name).slice(1).toLowerCase();
+    // 跳过自己产出的 5.1 成品（避免批量把 6 声道成品再混一遍）
+    const stem = ent.name.replace(/\.[^.]+$/, '');
+    if (AUDIO_EXTS.has(ext) && !SCAN_SKIP.has(ext) && !stem.endsWith('_5.1')) out.push(full);
   }
 }
 
@@ -203,6 +268,13 @@ function registerIpc() {
   });
   ipcMain.handle('settings:load', () => readSettings());
   ipcMain.handle('settings:save', (_e, s) => writeSettings(s));
+  ipcMain.handle('logs:path', () => ensureLogFile());
+  ipcMain.handle('logs:open', async () => {
+    const f = ensureLogFile();
+    if (!f) return { ok: false, error: '无法创建日志文件' };
+    try { const err = await shell.openPath(path.dirname(f)); return err ? { ok: false, error: err, path: f } : { ok: true, path: f }; }
+    catch (e) { return { ok: false, error: String(e.message || e), path: f }; }
+  });
 
   ipcMain.handle('pick:files', async () => {
     const r = await dialog.showOpenDialog({
@@ -267,16 +339,22 @@ function registerIpc() {
     const exe = corePath();
     const args = buildArgs(opts || {});
     if (!opts || (!opts.input && !opts.batch)) return { error: '没有输入文件' };
+    logLine(`run: ${exe} ${args.map((a) => (/[\s"]/.test(a) ? JSON.stringify(a) : a)).join(' ')}`);
     let proc;
     try {
       proc = spawn(exe, args, { windowsHide: true });
     } catch (e) {
+      logLine(`spawn 失败: ${e.message || e}`);
       return { error: `无法启动 upmix-core：${e.message || e}` };
     }
     child = proc;
     cancelled = false;
     const sender = event.sender;
-    sender.send('upmix:event', { type: 'started', exe, args });
+    const send = (payload) => {
+      try { if (!sender.isDestroyed()) sender.send('upmix:event', payload); } catch (e) { /* window closed */ }
+    };
+    send({ type: 'started', exe, args });
+    let spawnErr = null;
     let buf = '';
     const push = (data) => {
       buf += data.toString('utf8');
@@ -284,7 +362,10 @@ function registerIpc() {
       while ((idx = buf.indexOf('\n')) >= 0) {
         const line = buf.slice(0, idx).replace(/\r$/, '');
         buf = buf.slice(idx + 1);
-        if (line.trim()) sender.send('upmix:event', { type: 'line', text: line });
+        if (line.trim()) {
+          logLine(`[core] ${line}`);
+          send({ type: 'line', text: line });
+        }
       }
     };
     proc.stdout.on('data', push);
@@ -292,19 +373,26 @@ function registerIpc() {
     proc.on('error', (err) => {
       if (child === proc) child = null;
       cancelled = false;
-      sender.send('upmix:event', { type: 'error', message: `无法启动 upmix-core：${err.message}` });
+      spawnErr = err.message || String(err);
+      logLine(`core 错误: ${spawnErr}`);
+      send({ type: 'error', message: `无法启动 upmix-core：${spawnErr}` });
     });
     proc.on('close', (code, signal) => {
-      if (buf.trim()) sender.send('upmix:event', { type: 'line', text: buf.trim() });
+      if (buf.trim()) {
+        logLine(`[core] ${buf.trim()}`);
+        send({ type: 'line', text: buf.trim() });
+      }
       if (child === proc) child = null;
       const wasCancelled = cancelled || !!signal;
       cancelled = false;
-      sender.send('upmix:event', {
+      logLine(`run 结束 code=${code} signal=${signal || '-'} cancelled=${wasCancelled}`);
+      send({
         type: 'done',
         code: wasCancelled ? 1 : (code ?? 1),
         signal: signal || null,
         cancelled: wasCancelled,
-        message: wasCancelled ? '已取消。' : (code === 0 ? '完成。' : null),
+        message: wasCancelled ? '已取消。'
+          : (code === 0 ? '完成。' : (spawnErr ? `无法启动 upmix-core：${spawnErr}` : null)),
       });
     });
     return { ok: true, exe, args };

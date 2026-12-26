@@ -51,6 +51,7 @@ const DEFAULTS = {
   auto: { vocalCenter: 1, vocalWidth: 0.3, drumCenter: 0.15, otherSurround: 0.6, lfeGain: -3, lfeHz: 150 },
   wallpaperPath: '',
   cardPaths: ['', '', '', ''],
+  savedImages: { wallpaper: '', cards: ['', '', '', ''] },
 };
 
 const state = {
@@ -162,6 +163,22 @@ function effectiveSeed() {
     for (let i = 0; i < 4; i++) if (state.seeds.cards[i]) return state.seeds.cards[i];
   }
   return null;
+}
+
+/** 压缩成 ≤max px 的 JPEG dataURL（≤~200KB），用于把壁纸/卡片图持久化进 settings.json */
+async function compressImage(url, max = 900) {
+  try {
+    const img = await loadImage(url);
+    const w = img.naturalWidth || img.width, h = img.naturalHeight || img.height;
+    const s = Math.min(1, max / Math.max(w, h));
+    const c = document.createElement('canvas');
+    c.width = Math.max(1, Math.round(w * s)); c.height = Math.max(1, Math.round(h * s));
+    const g = c.getContext('2d');
+    g.drawImage(img, 0, 0, c.width, c.height);
+    return c.toDataURL('image/jpeg', 0.82);
+  } catch (e) {
+    return url;
+  }
 }
 
 /** 应用主题：dataset + Monet 生成的 M3 色板变量 */
@@ -381,6 +398,7 @@ function applyCardImages() {
 // saturation 1.5-2.1 / rim 0.28-0.6 / rimWidth 1.2dp / dispersion 6.5 / haze 0.72 + hazeBlur 15.6dp
 // ---------------------------------------------------------------------------
 const GLASS = { raf: 0, tex: new Map(), gl: new WeakMap(), warned: false };
+let glassDead = false;
 
 const GLASS_VS = `
 attribute vec2 a_pos;
@@ -404,12 +422,12 @@ uniform vec4 u_tint;        // 表面着色 rgba
 uniform vec4 u_opt;         // saturation, brightness, rim, hairline
 uniform float u_haze;       // 模糊份额
 
-float sdRound(vec2 p, vec2 half, float r) {
-  vec2 q = abs(p) - half + r;
+float sdRound(vec2 p, vec2 hs, float r) {
+  vec2 q = abs(p) - hs + r;
   return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
 }
-vec2 nRound(vec2 p, vec2 half, float r) {
-  vec2 q = abs(p) - half + r;
+vec2 nRound(vec2 p, vec2 hs, float r) {
+  vec2 q = abs(p) - hs + r;
   if (q.x > 0.0 && q.y > 0.0) return normalize(sign(p) * q);
   if (q.x > q.y) return vec2(sign(p.x), 0.0);
   return vec2(0.0, sign(p.y));
@@ -418,17 +436,17 @@ vec2 uvAt(vec2 pagePoint) { return (pagePoint - u_wall.xy) / u_wall.z / u_texSiz
 
 void main() {
   vec2 p = v_pos * u_size;
-  vec2 half = u_size * 0.5;
-  vec2 c = p - half;
-  float r = min(u_shape.x, min(half.x, half.y));
-  float dist = sdRound(c, half, r);
+  vec2 hs = u_size * 0.5;
+  vec2 c = p - hs;
+  float r = min(u_shape.x, min(hs.x, hs.y));
+  float dist = sdRound(c, hs, r);
   float inset = -dist;
-  vec2 n = nRound(c, half, r);
+  vec2 n = nRound(c, hs, r);
 
-  float bevel = min(u_shape.y, min(half.x, half.y) * 0.5);
+  float bevel = min(u_shape.y, min(hs.x, hs.y) * 0.5);
   float rise = 1.0 - clamp(inset / bevel, 0.0, 1.0);
   // 圆弧剖面 bevel：越靠边越陡，把外侧内容挤进边缘
-  float depth = min(u_shape.z, min(half.x, half.y)) * (1.0 - sqrt(max(0.0, 1.0 - rise * rise)));
+  float depth = min(u_shape.z, min(hs.x, hs.y)) * (1.0 - sqrt(max(0.0, 1.0 - rise * rise)));
   vec2 shift = -n * depth;
   vec2 pageP = u_origin + p + shift;
   vec2 uv = uvAt(pageP);
@@ -470,12 +488,13 @@ function glassGL(canvas) {
   let st = GLASS.gl.get(canvas);
   if (st) return st;
   const gl = canvas.getContext('webgl', { alpha: true, premultipliedAlpha: false, antialias: false });
-  if (!gl) { GLASS.warned = true; return null; }
+  if (!gl) { GLASS.warned = true; glassDead = true; document.documentElement.classList.add('glass-fallback'); return null; }
   const compile = (type, src) => {
     const s = gl.createShader(type);
     gl.shaderSource(s, src); gl.compileShader(s);
     if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
       if (!GLASS.warned) { GLASS.warned = true; console.warn('[glass] shader:', gl.getShaderInfoLog(s)); }
+      glassDead = true; document.documentElement.classList.add('glass-fallback');
       return null;
     }
     return s;
@@ -486,6 +505,7 @@ function glassGL(canvas) {
   gl.attachShader(pro, vs); gl.attachShader(pro, fs); gl.linkProgram(pro);
   if (!gl.getProgramParameter(pro, gl.LINK_STATUS)) {
     if (!GLASS.warned) { GLASS.warned = true; console.warn('[glass] link:', gl.getProgramInfoLog(pro)); }
+    glassDead = true; document.documentElement.classList.add('glass-fallback');
     return null;
   }
   const buf = gl.createBuffer();
@@ -530,7 +550,7 @@ function glassBundle(src) {
 }
 
 async function renderGlassCard(card, cardIndex) {
-  if (state.glass !== 'liquid') return;
+  if (state.glass !== 'liquid' || glassDead) return;
   let canvas = card.querySelector(':scope > .glass-canvas');
   if (!canvas) return;
   if (!card.offsetWidth || !card.offsetHeight) return;
@@ -613,6 +633,10 @@ function applyGlassLayers() {
         canvas.className = 'glass-canvas';
         canvas.setAttribute('aria-hidden', 'true');
         card.prepend(canvas);
+      }
+      if (!card._glassObs && typeof ResizeObserver !== 'undefined') {
+        card._glassObs = true;
+        try { new ResizeObserver(() => scheduleGlass()).observe(card); } catch (e) { /* ignore */ }
       }
     }
   });
@@ -730,6 +754,10 @@ function renderFiles() {
       renderFiles();
       save();
     });
+    row.tabIndex = 0;
+    row.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); row.click(); }
+    });
     list.appendChild(row);
   });
   if (state.batch) {
@@ -824,7 +852,9 @@ async function startRun() {
   }
   if (!canStart()) return;
   state.running = true;
+  clearTimeout(state._hideTimer);
   state._lastOut = null;
+  state._lastLine = null;
   updateRunButton();
   const prog = $('#progress');
   prog.hidden = false;
@@ -892,6 +922,7 @@ function bindRunEvents() {
       const t = String(ev.text || '').trim();
       const outM = t.match(/^\s*->\s+(.+?)\s+\(\d+ ch,\s*\d+ Hz,\s*\d+-bit\)/);
       if (outM) state._lastOut = outM[1];
+      if (t && !t.startsWith('@@upmix ')) state._lastLine = t;
       if (t.startsWith('@@upmix ')) {
         // 结构化进度：{"stage":"重混中","progress":0.42}
         try {
@@ -923,16 +954,20 @@ function bindRunEvents() {
         const out = state._lastOut;
         state._lastOut = null;
         setStatus(out ? `完成：${out}` : (ev.message || '完成。'), 'ok');
-        setTimeout(() => { prog.hidden = true; prog.querySelector('#progress-fill').style.width = '0%'; }, 1500);
+        state._hideTimer = setTimeout(() => {
+          if (state.running) return;
+          prog.hidden = true; prog.querySelector('#progress-fill').style.width = '0%';
+        }, 1500);
       } else {
         prog.hidden = true;
-        setStatus('失败：' + (ev.message || `upmix-core 退出码 ${ev.code}`), 'err');
+        const msg = ev.message || state._lastLine || `upmix-core 退出码 ${ev.code}`;
+        setStatus('失败：' + msg + ' · 详细日志见设置 → 诊断日志', 'err');
       }
     } else if (ev.type === 'error') {
       state.running = false;
       $('#progress').hidden = true;
       updateRunButton();
-      setStatus('失败：' + ev.message, 'err');
+      setStatus('失败：' + (ev.message || state._lastLine || '未知错误') + ' · 详细日志见设置 → 诊断日志', 'err');
     }
   });
 }
@@ -941,6 +976,7 @@ function bindRunEvents() {
 // Params / controls wiring
 // ---------------------------------------------------------------------------
 function setMode(mode) {
+  if (state.running) { toast('正在运行，完成后再切换模式'); return; }
   state.mode = mode;
   $$('#seg-mode button').forEach(b => b.classList.toggle('on', b.dataset.mode === mode));
   $('#params-fast').hidden = mode !== 'fast';
@@ -998,10 +1034,16 @@ function bindSwitches() {
   Object.entries(toggles).forEach(([id, t]) => {
     const el = document.getElementById(id);
     if (!el) return;
-    const sync = () => el.classList.toggle('on', !!t.get());
+    const sync = () => {
+      el.classList.toggle('on', !!t.get());
+      el.setAttribute('aria-checked', String(!!t.get()));
+    };
     sync();
     el._sync = sync;
-    el.addEventListener('click', () => { t.set(!t.get()); sync(); save(); });
+    el.addEventListener('click', () => {
+      if (state.running && (id === 'sw-batch' || id === 'sw-keep-stems')) { toast('正在运行，完成后再改'); return; }
+      t.set(!t.get()); sync(); save();
+    });
     el.addEventListener('keydown', (e) => { if (e.key === ' ' || e.key === 'Enter') { e.preventDefault(); el.click(); } });
   });
 }
@@ -1089,13 +1131,21 @@ function bindSettings() {
     applyTheme(); renderThemeGrid(); renderSettingsControls(); save();
   });
   // fields
-  $('#indir').addEventListener('change', (e) => { state.indir = e.target.value.trim(); refreshFiles(false); save(); });
+  $('#indir').addEventListener('change', (e) => {
+    if (state.running) { toast('正在运行，完成后再改文件夹'); e.target.value = state.indir; return; }
+    state.indir = e.target.value.trim();
+    refreshFiles(false);
+    save();
+  });
   $('#indir').addEventListener('keydown', (e) => { if (e.key === 'Enter') e.target.blur(); });
   $('#outdir').addEventListener('change', (e) => { state.outdir = e.target.value.trim(); $('#btn-outdir').textContent = state.outdir ? `输出：${state.outdir.split('/').pop() || state.outdir}` : '输出：源文件旁'; save(); });
   $('#btn-pick-folder').addEventListener('click', pickFolder);
   $('#btn-pick-files').addEventListener('click', pickFiles);
   $('#btn-pick-outdir').addEventListener('click', pickOutFolder);
-  $('#btn-rescan').addEventListener('click', () => refreshFiles(false));
+  $('#btn-rescan').addEventListener('click', () => {
+    if (state.running) { toast('正在运行，完成后再扫描'); return; }
+    refreshFiles(false);
+  });
   $('#btn-outdir').addEventListener('click', pickOutFolder);
   // win size chips
   $$('#chips-win button').forEach(b => b.addEventListener('click', () => { state.fast.win = Number(b.dataset.win); renderSettingsControls(); save(); }));
@@ -1111,6 +1161,18 @@ function bindSettings() {
   });
   // run
   $('#btn-run').addEventListener('click', startRun);
+  // 诊断日志
+  const openLogs = $('#btn-open-logs');
+  if (openLogs) openLogs.addEventListener('click', async () => {
+    if (!api) { toast('预览模式没有日志'); return; }
+    try {
+      const r = await api.openLogs();
+      toast(r && r.ok ? '已打开日志目录' : ('打开失败：' + (r && r.error || '')));
+    } catch (e) { toast('打开失败：' + (e.message || e)); }
+  });
+  if (api && api.logPath) {
+    api.logPath().then((p) => { const el = $('#log-path'); if (el && p) el.value = p; }).catch(() => {});
+  }
   // settings image buttons
   $$('[data-pick]').forEach(b => b.addEventListener('click', () => chooseImage(b.dataset.pick)));
   $$('[data-clear]').forEach(b => b.addEventListener('click', () => clearImage(b.dataset.clear)));
@@ -1207,6 +1269,7 @@ async function setImage(kind, dataUrl, name) {
     state.wallpaperPath = name || '';
     state.seeds.wallpaper = info?.seed || null;
     state.sizes.wallpaper = info ? { w: info.w, h: info.h } : null;
+    state.savedImages.wallpaper = await compressImage(dataUrl);
     applyWallpaper();
   } else {
     const i = Number(kind);
@@ -1214,6 +1277,7 @@ async function setImage(kind, dataUrl, name) {
     state.cardPaths[i] = name || '';
     state.seeds.cards[i] = info?.seed || null;
     state.sizes.cards[i] = info ? { w: info.w, h: info.h } : null;
+    state.savedImages.cards[i] = await compressImage(dataUrl);
     updateThumb(i, dataUrl);
     applyCardImages();
   }
@@ -1224,10 +1288,12 @@ async function setImage(kind, dataUrl, name) {
 function clearImage(kind) {
   if (kind === 'wallpaper') {
     state.images.wallpaper = null; state.wallpaperPath = ''; state.seeds.wallpaper = null; state.sizes.wallpaper = null;
+    state.savedImages.wallpaper = '';
     applyWallpaper();
   } else {
     const i = Number(kind);
     state.images.cards[i] = null; state.cardPaths[i] = ''; state.seeds.cards[i] = null; state.sizes.cards[i] = null;
+    state.savedImages.cards[i] = '';
     updateThumb(i, null);
     applyCardImages();
   }
@@ -1246,6 +1312,7 @@ function switchTab(tab) {
   $('.views').scrollTop = 0;
   moveDockIndicator();
   updateSegmented();
+  scheduleGlass();
   save();
 }
 
@@ -1283,7 +1350,21 @@ async function loadSettings() {
   if (api) {
     try {
       const s = await api.loadSettings();
-      if (s) Object.assign(state, { ...DEFAULTS, ...s });
+      if (s && typeof s === 'object') {
+        Object.assign(state, structuredClone(DEFAULTS), s);
+        // 手改坏/旧版 settings 的兜底校验
+        if (!THEMES.some(t => t.id === state.theme)) state.theme = DEFAULTS.theme;
+        if (!['none', 'frosted', 'liquid'].includes(state.glass)) state.glass = DEFAULTS.glass;
+        if (!['fast', 'auto'].includes(state.mode)) state.mode = DEFAULTS.mode;
+        if (!['flac', 'wav'].includes(state.format)) state.format = DEFAULTS.format;
+        state.fast = { ...DEFAULTS.fast, ...(s.fast && typeof s.fast === 'object' ? s.fast : {}) };
+        state.auto = { ...DEFAULTS.auto, ...(s.auto && typeof s.auto === 'object' ? s.auto : {}) };
+        state.savedImages = { wallpaper: '', cards: ['', '', '', ''], ...(s.savedImages && typeof s.savedImages === 'object' ? s.savedImages : {}) };
+        if (!Array.isArray(state.savedImages.cards) || state.savedImages.cards.length !== 4) state.savedImages.cards = ['', '', '', ''];
+        if (!Array.isArray(state.cardPaths) || state.cardPaths.length !== 4) state.cardPaths = ['', '', '', ''];
+        state.seeds = { wallpaper: null, cards: [null, null, null, null] };
+        state.sizes = { wallpaper: null, cards: [null, null, null, null] };
+      }
       if (!state.indir) state.indir = await api.home();
     } catch (e) { /* defaults */ }
     // restore images from paths
@@ -1310,6 +1391,26 @@ async function loadSettings() {
           }
         } catch (e) { /* ignore */ }
       }
+    }
+    // settings 里持久化的压缩图片（不依赖原路径，重启后可恢复）
+    const savedImg = state.savedImages || {};
+    if (savedImg.wallpaper) {
+      try {
+        const info = await analyzeImage(savedImg.wallpaper);
+        state.images.wallpaper = savedImg.wallpaper;
+        state.seeds.wallpaper = info?.seed || null;
+        state.sizes.wallpaper = info ? { w: info.w, h: info.h } : null;
+      } catch (e) { /* ignore */ }
+    }
+    for (let i = 0; i < 4; i++) {
+      const u = savedImg.cards && savedImg.cards[i];
+      if (!u) continue;
+      try {
+        const info = await analyzeImage(u);
+        state.images.cards[i] = u;
+        state.seeds.cards[i] = info?.seed || null;
+        state.sizes.cards[i] = info ? { w: info.w, h: info.h } : null;
+      } catch (e) { /* ignore */ }
     }
     try { state.files = (await api.listAudio(state.indir)).map(p => ({ path: p, name: p.split(/[\\/]/).pop() })); } catch (e) { state.files = []; }
   } else {
@@ -1348,22 +1449,27 @@ function bindDnD() {
     api.onDrop(async (info) => {
       document.body.classList.remove('dragging');
       if (!info) return;
+      if (state.running) { toast('正在运行，完成后再拖入'); return; }
       try {
         if (info.dir) {
           state.indir = info.dir;
           $('#indir').value = state.indir;
           await refreshFiles(true);
           toast(`已切换音源文件夹：${state.files.length} 首`);
+          if (info.files && info.files.length) toast(`已切换文件夹（拖入的 ${info.files.length} 个文件未加入）`);
         } else if (info.files && info.files.length) {
+          let added = 0;
           for (const p of info.files) {
             if (!state.files.some((f) => f.path === p)) {
               state.files.push({ path: p, name: p.split(/[\\/]/).pop() });
+              added++;
             }
           }
           if (state.selected == null && state.files.length) state.selected = 0;
+          if (state.batch) { state.batch = false; renderSettingsControls(); }
           renderFiles();
           save();
-          toast(`已添加 ${info.files.length} 首`);
+          toast(added ? `已添加 ${added} 首` : '这些文件已在列表里');
         } else if (info.image) {
           const data = await api.imageDataUrl(info.image);
           if (data) await setImage('wallpaper', data, info.image);
@@ -1443,6 +1549,10 @@ async function init() {
       e.preventDefault();
       switchTab(['mix', 'tutorial', 'settings'][Number(e.key) - 1]);
     }
+  });
+  // 关窗前把 300ms 节流里没落盘的设置补写一次
+  window.addEventListener('beforeunload', () => {
+    if (api) { try { api.saveSettings(snapshot()); } catch (e) { /* ignore */ } }
   });
 
 }

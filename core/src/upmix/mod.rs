@@ -327,7 +327,64 @@ impl Upmixer {
         if input.num_channels() != 2 {
             bail!("upmix expects a stereo input, got {} channels", input.num_channels());
         }
+        // 单个 NaN/Inf 样本会污染整段 STFT / 增益统计：清理成 0（并保证后续都是有限数）。
+        let clean = if input.data.iter().any(|ch| ch.iter().any(|v| !v.is_finite())) {
+            let mut b = input.clone();
+            for ch in &mut b.data {
+                for v in ch.iter_mut() {
+                    if !v.is_finite() {
+                        *v = 0.0;
+                    }
+                }
+            }
+            Some(b)
+        } else {
+            None
+        };
+        let input = clean.as_ref().unwrap_or(input);
         let sr = input.sample_rate;
+        if sr < 4000 || sr > 768_000 {
+            bail!("unsupported sample rate {sr} Hz (need 4000..768000)");
+        }
+        if !self.cfg.win_size.is_power_of_two() || !(64..=65536).contains(&self.cfg.win_size) {
+            bail!(
+                "UpmixConfig.win_size 必须是 2 的幂且在 64..=65536 之间（当前 {}）",
+                self.cfg.win_size
+            );
+        }
+        for (name, v) in [
+            ("surround_delay_ms", self.cfg.surround_delay_ms),
+            ("surround_gain_db", self.cfg.surround_gain_db),
+            ("lfe_gain_db", self.cfg.lfe_gain_db),
+            ("lfe_low_hz", self.cfg.lfe_low_hz),
+            ("lfe_high_hz", self.cfg.lfe_high_hz),
+            ("surround_low_hz", self.cfg.surround_low_hz),
+            ("surround_high_hz", self.cfg.surround_high_hz),
+            ("fx", self.cfg.fx),
+            ("fy", self.cfg.fy),
+            ("vocal_boost_db", self.cfg.vocal_boost_db),
+            ("vocal_low_hz", self.cfg.vocal_low_hz),
+            ("vocal_high_hz", self.cfg.vocal_high_hz),
+        ] {
+            if !v.is_finite() {
+                bail!("UpmixConfig.{name} 不是有限数（{v}）");
+            }
+        }
+        if !(0.0..=200.0).contains(&self.cfg.surround_delay_ms) {
+            bail!(
+                "UpmixConfig.surround_delay_ms 需在 0..=200（当前 {}）",
+                self.cfg.surround_delay_ms
+            );
+        }
+        if self.cfg.lfe_high_hz <= self.cfg.lfe_low_hz
+            || self.cfg.lfe_high_hz >= sr as f64 * 0.5
+        {
+            bail!(
+                "UpmixConfig.lfe_low_hz/lfe_high_hz 非法（{}..{} Hz，采样率 {sr}）",
+                self.cfg.lfe_low_hz,
+                self.cfg.lfe_high_hz
+            );
+        }
         let n = input.num_frames();
         let win = self.cfg.win_size;
         let hop = win / 2;

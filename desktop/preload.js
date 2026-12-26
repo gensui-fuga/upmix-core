@@ -13,6 +13,8 @@ contextBridge.exposeInMainWorld('upmix', {
   home: () => ipcRenderer.invoke('env:home'),
   runUpmix: (o) => ipcRenderer.invoke('upmix:run', o),
   cancelUpmix: () => ipcRenderer.invoke('upmix:cancel'),
+  logPath: () => ipcRenderer.invoke('logs:path'),
+  openLogs: () => ipcRenderer.invoke('logs:open'),
   onUpmixEvent: (cb) => { ipcRenderer.on('upmix:event', (_e, d) => cb(d)); },
   onDrop: (cb) => { ipcRenderer.on('upmix:drop', (_e, d) => cb(d)); },
 });

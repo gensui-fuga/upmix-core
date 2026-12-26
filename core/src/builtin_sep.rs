@@ -228,6 +228,12 @@ pub fn separate(buf: &AudioBuffer) -> Result<StemAudio> {
 
         let window = stem_splitter_core::core::engine::run_window_demucs(&left, &right)
             .map_err(|e| anyhow::anyhow!("推理失败: {e}"))?;
+        let n_stems = window.shape()[0];
+        if [vi, di, bi, oi].iter().any(|&i| i >= n_stems) {
+            anyhow::bail!(
+                "模型输出只有 {n_stems} 轨，但 manifest 需要 vocals/drums/bass/other 4 轨（索引越界）"
+            );
+        }
         let t_out = window.shape()[2];
         let copy = hop.min(t_out).min(n - pos);
         // window 的 shape 是 [stem, 声道, 时间]：声道 0 是 L、1 是 R。

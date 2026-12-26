@@ -155,6 +155,9 @@ pub fn build_output_blocks(source: &[Block], extra_tags: &[String]) -> Vec<Block
                 // 同样要滤容器噪声，否则 m4a 会把 handler_name 带进 FLAC。
                 let mut c = parse_vorbis(data);
                 c.retain(|x| !is_container_noise(x));
+                // 输出是 6 声道 5.1；源里的 WAVEFORMATEXTENSIBLE_CHANNEL_MASK 是 2 声道的旧掩码，
+                // 带过去会让播放器按错误布局解析 6 声道。丢掉，由输出格式自己写正确布局。
+                c.retain(|x| !x.to_ascii_lowercase().starts_with("waveformatextensible_channel_mask="));
                 comments.extend(c);
             }
             T_PICTURE | T_APPLICATION => out.push((*typ, data.clone())),
@@ -347,7 +350,9 @@ fn riff_info_key(tag: &str) -> Option<[u8; 4]> {
     let k = tag.split('=').next()?.trim().to_ascii_uppercase();
     let v = match k.as_str() {
         "TITLE" => b"INAM",
-        "ARTIST" | "ALBUMARTIST" | "ALBUM_ARTIST" => b"IART",
+        // ALBUMARTIST 也映射 IART 会和 ARTIST 抢同一个键（先到先得 → artist 可能被顶掉）。
+        // RIFF INFO 没有专辑艺术家键，宁可不写也不覆盖 artist。
+        "ARTIST" => b"IART",
         "ALBUM" => b"IPRD",
         "GENRE" => b"IGNR",
         "DATE" | "YEAR" => b"ICRD",
@@ -447,7 +452,8 @@ fn build_id3(pairs: &[(String, String)]) -> Vec<u8> {
     for (k, v) in pairs {
         let id: Option<[u8; 4]> = match k.as_str() {
             "LYRICS" | "UNSYNCEDLYRICS" | "UNSYNCED_LYRICS" => Some(*b"USLT"),
-            "COMPOSER" | "LYRICIST" => Some(*b"TCOM"),
+            // LYRICIST 不再也映射 TCOM：和 COMPOSER 撞帧，先到先得会让作词人顶掉作曲者。
+            "COMPOSER" => Some(*b"TCOM"),
             _ => None,
         };
         if let Some(id) = id {

@@ -418,6 +418,10 @@ jobs:
           cp "$WFF" "$WDIR/ffmpeg.exe"
           cp -r "$MODELS" "$WDIR/models"
           (cd "$WDIR" && zip -r -q "$GITHUB_WORKSPACE/upmix-core-windows-x86_64.zip" . -i '*.exe' -i 'models/*')
+          # 桌面（Electron）包在 artifact 子目录里，复制到工作区根才匹配 release 的 files 列表
+          DTAR=$(find upmix-desktop-linux -type f -name 'upmix-desktop-linux-x64.tar.gz' | head -1)
+          test -n "$DTAR"
+          cp "$DTAR" "$GITHUB_WORKSPACE/upmix-desktop-linux-x64.tar.gz"
           ls -la "$GITHUB_WORKSPACE"/*.tar.gz "$GITHUB_WORKSPACE"/*.zip
 
       - uses: softprops/action-gh-release@v2

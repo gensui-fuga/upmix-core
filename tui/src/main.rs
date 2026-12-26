@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant};
 
-use crossterm::event::{self, Event, KeyCode, KeyEventKind};
+use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen};
 use crossterm::execute;
 use ratatui::backend::CrosstermBackend;
@@ -249,8 +249,24 @@ fn run(term: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App) -> anyh
                 if k.kind != KeyEventKind::Press {
                     continue;
                 }
+                if k.modifiers.contains(KeyModifiers::CONTROL)
+                    && matches!(k.code, KeyCode::Char('c') | KeyCode::Char('C'))
+                {
+                    // 运行中退出 = 中断写入；只在空闲时允许。
+                    if app.running {
+                        app.status = "正在运行…等它完成再退出（Ctrl+C 暂时无效）".to_string();
+                        continue;
+                    }
+                    return Ok(());
+                }
                 match k.code {
-                    KeyCode::Char('q') | KeyCode::Esc => return Ok(()),
+                    KeyCode::Char('q') | KeyCode::Esc => {
+                        if app.running {
+                            app.status = "正在运行…等它完成再退出（q 暂时无效）".to_string();
+                        } else {
+                            return Ok(());
+                        }
+                    }
                     KeyCode::Tab | KeyCode::Down => {
                         app.sel = (app.sel + 1) % app.params.len();
                     }

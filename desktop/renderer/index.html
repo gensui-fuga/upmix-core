@@ -254,6 +254,15 @@
             <button data-fmt="flac" class="on">FLAC</button><button data-fmt="wav">WAV</button>
           </div>
         </article>
+
+        <article class="card">
+          <div class="card-head"><h2>诊断日志</h2></div>
+          <p class="hint">主进程与 upmix-core 的全部输出（含每次运行使用的命令行）按天写到 <code>userData/logs/upmix-*.log</code>。出问题时把这段日志保存下来。</p>
+          <div class="field-row">
+            <label class="field grow"><span class="ms" data-icon="folder_open"></span><input id="log-path" type="text" readonly spellcheck="false" placeholder="日志文件"></label>
+            <button class="btn soft" id="btn-open-logs">打开日志</button>
+          </div>
+        </article>
       </section>
     </main>
 
