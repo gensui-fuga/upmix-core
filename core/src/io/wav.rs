@@ -99,8 +99,19 @@ pub fn write(path: &Path, buf: &AudioBuffer, source: Option<&Path>) -> Result<()
     };
     let mut writer = hound::WavWriter::create(path, spec)
         .with_context(|| format!("creating WAV {}", path.display()))?;
-    for v in buf.to_i32_interleaved(bits) {
-        writer.write_sample(v).context("writing WAV sample")?;
+    // 分块逐样本写，避免 to_i32_interleaved() 再分配一份 n*channels 的 i32 大 Vec（长文件上 GB 级峰值）。
+    let nc = buf.num_channels();
+    let total = buf.num_frames();
+    let mut f0 = 0usize;
+    while f0 < total {
+        let f1 = (f0 + 65536).min(total);
+        for f in f0..f1 {
+            for c in 0..nc {
+                let v = AudioBuffer::quantize_sample(buf.data[c][f], bits);
+                writer.write_sample(v).context("writing WAV sample")?;
+            }
+        }
+        f0 = f1;
     }
     writer.finalize().context("finalizing WAV")?;
     // hound 只写 fmt + data，标签得自己补。

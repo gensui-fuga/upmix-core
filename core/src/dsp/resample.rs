@@ -16,12 +16,35 @@ pub fn resample(buf: &AudioBuffer, target_sr: u32) -> AudioBuffer {
     let frames_out = ((frames_in as f64) * ratio).round() as usize;
     // 降采样时把 sinc 截止频率压到目标奈奎斯特，避免混叠。
     let cutoff = ratio.min(1.0);
-    // 抽头数必须随 1/cutoff 增长：截止频率越低，sinc 主瓣越宽，固定 16 抽头会
-    // 把主瓣截断，结果是通带下垂 + 过渡带混叠（实测 192k→44.1k 在 0.9fc 只有
-    // -4.1 dB，1.5fc 处才 -14 dB）。取偶数，并设上限避免极端采样率下开销失控。
-    let taps: i64 = (((16.0 / cutoff).ceil() as i64) + 1) & !1;
-    let taps = taps.clamp(16, 512);
+    // 抽头数随 1/cutoff 增长；上采样也至少 32 抽头（16 抽头上采样在近 Nyquist 有镜像/调制失真）。
+    let taps: i64 = (((32.0 / cutoff).ceil() as i64) + 1) & !1;
+    let taps = taps.clamp(32, 512);
+    let tt = taps as usize;
     let half = taps as f64 / 2.0;
+    let pi = std::f64::consts::PI;
+
+    // 相位量化核表：内部样本直接查表，避免每个样本×每抽头都算 3 次 sin/cos。
+    // 256 相位（误差 ≤1/512 样本）远低于 24-bit 量化噪声。
+    const PHASES: usize = 256;
+    let mut kernel = vec![0.0f64; PHASES * tt];
+    for p in 0..PHASES {
+        let frac = p as f64 / PHASES as f64;
+        let mut norm = 0.0f64;
+        for k in 0..tt {
+            let dist = frac + half - k as f64;
+            let x = pi * dist * cutoff;
+            let sinc = if x.abs() < 1e-9 { 1.0 } else { x.sin() / x };
+            let wp = dist / half;
+            let w = 0.42 + 0.5 * (pi * wp).cos() + 0.08 * (2.0 * pi * wp).cos();
+            let h = sinc * w * cutoff;
+            kernel[p * tt + k] = h;
+            norm += h;
+        }
+        let inv = if norm.abs() > 1e-12 { 1.0 / norm } else { 1.0 };
+        for k in 0..tt {
+            kernel[p * tt + k] *= inv;
+        }
+    }
 
     let mut data = Vec::with_capacity(buf.num_channels());
     for ch in &buf.data {
@@ -29,12 +52,29 @@ pub fn resample(buf: &AudioBuffer, target_sr: u32) -> AudioBuffer {
         for i in 0..frames_out {
             let center = i as f64 / ratio;
             let first = center.floor() as i64 - taps / 2;
+            let frac = center - center.floor();
+            if first >= 0 && first + taps <= frames_in as i64 {
+                let mut p = (frac * PHASES as f64 + 0.5) as usize;
+                let mut base = first;
+                if p >= PHASES {
+                    p -= PHASES;
+                    base += 1;
+                }
+                let row = &kernel[p * tt..p * tt + tt];
+                let base = base as usize;
+                let mut acc = 0.0f64;
+                for k in 0..tt {
+                    acc += ch[base + k] * row[k];
+                }
+                out.push(acc);
+                continue;
+            }
             let mut acc = 0.0f64;
             let mut norm = 0.0f64;
             for k in 0..taps {
                 let idx = first + k;
                 let dist = center - idx as f64;
-                let x = std::f64::consts::PI * dist * cutoff;
+                let x = pi * dist * cutoff;
                 let sinc = if x.abs() < 1e-9 { 1.0 } else { x.sin() / x };
                 // Blackman 窗必须按「到插值点的距离」算，不能按抽头序号 k 算：
                 // center 一般不是整数，按序号算出来的窗中心会偏离 sinc 中心
@@ -42,8 +82,8 @@ pub fn resample(buf: &AudioBuffer, target_sr: u32) -> AudioBuffer {
                 // 变化的相位调制（实测 0.9π 处相位误差 +20.2°）。
                 let wp = dist / half;
                 let w = 0.42
-                    + 0.5 * (std::f64::consts::PI * wp).cos()
-                    + 0.08 * (2.0 * std::f64::consts::PI * wp).cos();
+                    + 0.5 * (pi * wp).cos()
+                    + 0.08 * (2.0 * pi * wp).cos();
                 let h = sinc * w * cutoff;
                 // 边缘用「钳位复制」而不是跳过越界抽头：跳过会让首尾的核变成
                 // 单边，再按 norm 归一化就产生瞬态（实测首个插值样本偏差 33%，

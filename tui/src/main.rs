@@ -37,6 +37,7 @@ struct Param {
 
 struct App {
     input: Option<PathBuf>,
+    edit: Option<String>,
     params: Vec<Param>,
     sel: usize,
     status: String,
@@ -54,6 +55,7 @@ impl App {
         };
         Self {
             input,
+            edit: None,
             params: vec![
                 Param { name: "LFE gain", value: -3.0, min: -18.0, max: 6.0, step: 1.0, unit: "dB" },
                 Param { name: "Surround gain", value: -3.0, min: -12.0, max: 0.0, step: 0.5, unit: "dB" },
@@ -209,10 +211,11 @@ fn ui(frame: &mut Frame, app: &App) {
         chunks[3],
     );
 
-    frame.render_widget(
-        Paragraph::new("Tab/↑↓ select · ←→ adjust · Enter start · q quit"),
-        chunks[4],
-    );
+    let hint = match &app.edit {
+        Some(buf) => format!("输入音频路径（Enter 确认 · Esc 取消）：{buf}▏"),
+        None => "Tab/↑↓ select · ←→ adjust · Enter start · e input path · q quit".to_string(),
+    };
+    frame.render_widget(Paragraph::new(hint), chunks[4]);
 }
 
 fn main() -> anyhow::Result<()> {
@@ -247,6 +250,35 @@ fn run(term: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App) -> anyh
         if event::poll(Duration::from_millis(120))? {
             if let Event::Key(k) = event::read()? {
                 if k.kind != KeyEventKind::Press {
+                    continue;
+                }
+                // 在 TUI 里编辑输入路径（按 e）
+                if app.edit.is_some() {
+                    let mut buf = app.edit.take().unwrap();
+                    match k.code {
+                        KeyCode::Enter => {
+                            let s = buf.trim().to_string();
+                            if !s.is_empty() {
+                                app.input = Some(PathBuf::from(s));
+                                app.status = format!(
+                                    "Ready: {}",
+                                    app.input.as_ref().unwrap().display()
+                                );
+                            } else {
+                                app.status = "路径为空，未更改".to_string();
+                            }
+                        }
+                        KeyCode::Esc => {}
+                        KeyCode::Backspace => {
+                            buf.pop();
+                            app.edit = Some(buf);
+                        }
+                        KeyCode::Char(c) if !c.is_control() => {
+                            buf.push(c);
+                            app.edit = Some(buf);
+                        }
+                        _ => app.edit = Some(buf),
+                    }
                     continue;
                 }
                 if k.modifiers.contains(KeyModifiers::CONTROL)
@@ -290,6 +322,16 @@ fn run(term: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App) -> anyh
                     KeyCode::Enter => {
                         if !app.running {
                             app.start();
+                        }
+                    }
+                    KeyCode::Char('e') => {
+                        if !app.running {
+                            app.edit = Some(
+                                app.input
+                                    .as_ref()
+                                    .map(|p| p.display().to_string())
+                                    .unwrap_or_default(),
+                            );
                         }
                     }
                     _ => {}

@@ -184,7 +184,10 @@ pub fn decompose_bin(
         phase_dif = 2.0 * PI - phase_dif;
     }
     let mag_total = (l_mag * l_mag + r_mag * r_mag).sqrt();
-    let c_mag = mag_sum * 0.5;
+    // 中置/LFE 的幅度必须用真正的和信号 |(L+R)/2|。
+    // 旧值 (|L|+|R|)/2 对反相信号不为 0：L=-R 的低频会被错误地算成 mid，
+    // 灌进 FC/LFE（实测 40Hz 反相输入让 LFE 达到单声道输入的 2 倍多）。
+    let c_mag = (l + r).norm() * 0.5;
     let c_phase = (l.im + r.im).atan2(l.re + r.re);
 
     let (x, y) = stereo_position(mag_dif, phase_dif);
@@ -532,7 +535,8 @@ impl Upmixer {
                 den += dml * dml + dmr * dmr;
             }
             if den > 1e-18 {
-                let g = (num / den).clamp(0.1, 4.0);
+                // 限幅收窄：旧上限 +12dB 在极端反相场景会把整轨放大到削波。
+                let g = (num / den).clamp(0.2, 2.0);
                 buf.apply_gain(g);
             }
         }
