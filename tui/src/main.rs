@@ -223,14 +223,20 @@ fn main() -> anyhow::Result<()> {
     enable_raw_mode()?;
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen)?;
+    // Drop 守卫：run() 出错/提前返回时也要把终端还原（关 raw 模式、退出备用屏、
+    // 显示光标），不然用户的 shell 会被留在 raw + alternate screen 里。
+    struct RestoreTerm;
+    impl Drop for RestoreTerm {
+        fn drop(&mut self) {
+            let _ = disable_raw_mode();
+            let mut out = io::stdout();
+            let _ = execute!(out, LeaveAlternateScreen, crossterm::cursor::Show);
+        }
+    }
+    let _restore = RestoreTerm;
     let mut term = Terminal::new(CrosstermBackend::new(stdout))?;
 
-    let res = run(&mut term, &mut app);
-
-    disable_raw_mode()?;
-    execute!(term.backend_mut(), LeaveAlternateScreen)?;
-    term.show_cursor()?;
-    res
+    run(&mut term, &mut app)
 }
 
 fn run(term: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App) -> anyhow::Result<()> {

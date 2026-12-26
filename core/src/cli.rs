@@ -177,6 +177,13 @@ pub fn run() -> Result<()> {
     if !matches!(cli.format.as_str(), "flac" | "wav") {
         bail!("unknown --format '{}' (flac|wav)", cli.format);
     }
+    // Stft::new 里是 assert（会 panic）。CLI 收外部输入，这里提前给明白的报错。
+    if !cli.win_size.is_power_of_two() || !(256..=65536).contains(&cli.win_size) {
+        bail!(
+            "--win-size 必须是 2 的幂且在 256..=65536 之间（当前 {}）",
+            cli.win_size
+        );
+    }
     // 后端选择：只接受已知 id，并且要求当前构建/本机真的可行——否则宁可现在
     // 报错，也不要等到推理中途吃一个 "Failed to activate forced execution
     // provider"。

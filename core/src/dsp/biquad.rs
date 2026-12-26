@@ -123,21 +123,20 @@ pub struct Lr4 {
 
 impl Lr4 {
     pub fn lowpass(sample_rate: f64, f: f64) -> Self {
-        // Butterworth 4th-order Q values
-        let q1 = 0.541_196_1;
-        let q2 = 1.306_563;
+        // LR4 = 两级相同的 2 阶 Butterworth（每级 Q = 1/√2），在 f 处 -6 dB。
+        // 旧值 0.5412/1.3066 是单个 4 阶 Butterworth（f 处 -3 dB），不是 Linkwitz-Riley。
+        let q = std::f64::consts::FRAC_1_SQRT_2;
         Self {
-            s1: Biquad::lowpass(sample_rate, f, q1),
-            s2: Biquad::lowpass(sample_rate, f, q2),
+            s1: Biquad::lowpass(sample_rate, f, q),
+            s2: Biquad::lowpass(sample_rate, f, q),
         }
     }
 
     pub fn highpass(sample_rate: f64, f: f64) -> Self {
-        let q1 = 0.541_196_1;
-        let q2 = 1.306_563;
+        let q = std::f64::consts::FRAC_1_SQRT_2;
         Self {
-            s1: Biquad::highpass(sample_rate, f, q1),
-            s2: Biquad::highpass(sample_rate, f, q2),
+            s1: Biquad::highpass(sample_rate, f, q),
+            s2: Biquad::highpass(sample_rate, f, q),
         }
     }
 

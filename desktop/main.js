@@ -18,6 +18,7 @@ const IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'webp', 'bmp', 'gif', 'avif'])
 
 const APP_DIR = __dirname;
 let child = null;
+let cancelled = false;
 
 protocol.registerSchemesAsPrivileged([
   { scheme: 'app', privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true, corsEnabled: true } },
@@ -273,6 +274,7 @@ function registerIpc() {
       return { error: `无法启动 upmix-core：${e.message || e}` };
     }
     child = proc;
+    cancelled = false;
     const sender = event.sender;
     sender.send('upmix:event', { type: 'started', exe, args });
     let buf = '';
@@ -289,15 +291,20 @@ function registerIpc() {
     proc.stderr.on('data', push);
     proc.on('error', (err) => {
       if (child === proc) child = null;
+      cancelled = false;
       sender.send('upmix:event', { type: 'error', message: `无法启动 upmix-core：${err.message}` });
     });
     proc.on('close', (code, signal) => {
       if (buf.trim()) sender.send('upmix:event', { type: 'line', text: buf.trim() });
       if (child === proc) child = null;
+      const wasCancelled = cancelled || !!signal;
+      cancelled = false;
       sender.send('upmix:event', {
         type: 'done',
-        code: signal ? 1 : code,
-        message: signal ? `已取消（${signal}）` : (code === 0 ? '完成。' : null),
+        code: wasCancelled ? 1 : (code ?? 1),
+        signal: signal || null,
+        cancelled: wasCancelled,
+        message: wasCancelled ? '已取消。' : (code === 0 ? '完成。' : null),
       });
     });
     return { ok: true, exe, args };
@@ -305,6 +312,7 @@ function registerIpc() {
 
   ipcMain.handle('upmix:cancel', () => {
     if (!child) return { ok: false };
+    cancelled = true;
     try { child.kill('SIGTERM'); } catch (e) { /* ignore */ }
     return { ok: true };
   });

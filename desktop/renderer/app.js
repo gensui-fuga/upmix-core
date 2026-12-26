@@ -724,9 +724,9 @@ function renderFiles() {
     row.innerHTML = `<span class="ms">${ICONS.library_music}</span><span class="fname">${escapeHtml(f.name)}</span><span class="ftag">${escapeHtml(ext)}</span>` +
       (sel ? `<span class="fcheck"><span class="ms">${ICONS.check}</span></span>` : '');
     row.addEventListener('click', () => {
-      if (state.running) return;
+      if (state.running) { toast('正在运行，完成后再切换文件'); return; }
       state.selected = i;
-      if (state.batch) state.batch = false;
+      if (state.batch) { state.batch = false; renderSettingsControls(); }
       renderFiles();
       save();
     });
@@ -735,7 +735,7 @@ function renderFiles() {
   if (state.batch) {
     const k = document.createElement('div');
     k.className = 'file-row sel';
-    k.innerHTML = `<span class="ms">${ICONS.check}</span><span class="fname">批量：处理全部 ${fmtCount(state.files.length)}</span>`;
+    k.innerHTML = `<span class="ms">${ICONS.check}</span><span class="fname">批量：处理文件夹内 ${fmtCount(state.files.length)}</span>`;
     list.prepend(k);
   }
   updateRunButton();
@@ -770,8 +770,9 @@ async function refreshFiles(silent = true) {
 // ---------------------------------------------------------------------------
 function canStart() {
   if (state.running) return true;
+  if (state.batch) return !!state.indir;
   if (!state.files.length) return false;
-  return state.batch || (state.selected != null && state.selected < state.files.length);
+  return state.selected != null && state.selected < state.files.length;
 }
 
 function setStatus(text, kind = '') {
@@ -790,9 +791,11 @@ function updateRunButton() {
     btn.classList.remove('running');
     btn.innerHTML = `<span class="ms">${ICONS.play_arrow}</span><span id="run-label">开始重混 → 5.1</span>`;
     const sel = state.batch ? null : state.files[state.selected];
-    if (!state.files.length) setStatus('选择一首歌，然后开始。', '');
-    else if (state.batch) setStatus(`已选 ${state.files.length} 首（批量）· ${state.mode === 'fast' ? '快速 STFT' : '自动分离 Demucs'}`, '');
-    else if (sel) setStatus(`已选：${sel.name} · ${state.mode === 'fast' ? '快速 STFT' : '自动分离 Demucs'}`, '');
+    const modeName = state.mode === 'fast' ? '快速 STFT' : '自动分离 Demucs';
+    if (state.batch && !state.indir) setStatus('批量模式：先选择一个音乐文件夹。', '');
+    else if (!state.files.length) setStatus('选择一首歌，然后开始。', '');
+    else if (state.batch) setStatus(`文件夹内 ${state.files.length} 首（批量）· ${modeName}`, '');
+    else if (sel) setStatus(`已选：${sel.name} · ${modeName}`, '');
     else setStatus('选择一首歌，然后开始。', '');
   }
 }
@@ -821,7 +824,7 @@ async function startRun() {
   }
   if (!canStart()) return;
   state.running = true;
-  state._setupProgress = true;
+  state._lastOut = null;
   updateRunButton();
   const prog = $('#progress');
   prog.hidden = false;
@@ -887,6 +890,8 @@ function bindRunEvents() {
       setStatus('运行中…', 'run');
     } else if (ev.type === 'line') {
       const t = String(ev.text || '').trim();
+      const outM = t.match(/^\s*->\s+(.+?)\s+\(\d+ ch,\s*\d+ Hz,\s*\d+-bit\)/);
+      if (outM) state._lastOut = outM[1];
       if (t.startsWith('@@upmix ')) {
         // 结构化进度：{"stage":"重混中","progress":0.42}
         try {
@@ -908,9 +913,16 @@ function bindRunEvents() {
       const prog = $('#progress');
       prog.classList.remove('indeterminate');
       updateRunButton();
-      if (ev.code === 0) {
+      if (ev.cancelled || ev.signal) {
+        state._lastOut = null;
+        prog.hidden = true;
+        prog.querySelector('#progress-fill').style.width = '0%';
+        setStatus('已取消。', '');
+      } else if (ev.code === 0) {
         prog.querySelector('#progress-fill').style.width = '100%';
-        setStatus(ev.message || '完成。', 'ok');
+        const out = state._lastOut;
+        state._lastOut = null;
+        setStatus(out ? `完成：${out}` : (ev.message || '完成。'), 'ok');
         setTimeout(() => { prog.hidden = true; prog.querySelector('#progress-fill').style.width = '0%'; }, 1500);
       } else {
         prog.hidden = true;
@@ -944,26 +956,6 @@ function setMode(mode) {
   updateSegmented();
 }
 
-function bindRange(id, get, set, fmt) {
-  const input = $(`#${id}`);
-  if (!input) return;
-  const sync = () => {
-    const v = Number(input.value);
-    const min = Number(input.min), max = Number(input.max);
-    input.style.setProperty('--fill', `${((v - min) / (max - min)) * 100}%`);
-    const out = $(`#v-${id.replace(/^[pa]-/, '')}`) || $(`#v${id.replace(/^[pa]/, '')}`) || $(`#${id.replace(/^p-/, 'v-').replace(/^a-/, 'va-').replace(/^a-/, 'va-')}`);
-    const label = document.getElementById(id === 'p-lfe-gain' ? 'v-lfe-gain' : id === 'p-sur-gain' ? 'v-sur-gain' : id === 'p-sur-delay' ? 'v-sur-delay' : id === 'p-vocal' ? 'v-vocal' : 'va-' + id.slice(2));
-    if (label) label.textContent = fmt(v);
-  };
-  input.value = get();
-  sync();
-  input.addEventListener('input', () => {
-    set(Number(input.value));
-    sync();
-    save();
-  });
-}
-
 const winLabelMap = { 'p-lfe-gain': 'v-lfe-gain', 'p-sur-gain': 'v-sur-gain', 'p-sur-delay': 'v-sur-delay', 'p-vocal': 'v-vocal',
   'a-vocal-center': 'va-vocal-center', 'a-vocal-width': 'va-vocal-width', 'a-drum-center': 'va-drum-center',
   'a-other-surround': 'va-other-surround', 'a-lfe-gain': 'va-lfe-gain', 'a-lfe-hz': 'va-lfe-hz' };
@@ -989,20 +981,29 @@ function bindRange2(id, get, set, fmt) {
 function bindSwitches() {
   // generic click handler for [role=switch] with id-based toggles
   const toggles = {
-    'sw-batch': { get: () => state.batch, set: v => { state.batch = v; renderFiles(); } },
+    'sw-batch': {
+      get: () => state.batch,
+      set: v => {
+        if (v && !state.indir) { toast('先选择音乐文件夹，再打开批量'); return; }
+        state.batch = v;
+        // 批量 = 整个文件夹：打开时重扫目录（手动 +文件 加入的散文件不参与批量）
+        if (v) refreshFiles(true);
+        renderFiles();
+      },
+    },
     'sw-keep-stems': { get: () => state.keepStems, set: v => { state.keepStems = v; } },
     'sw-monet': { get: () => state.monet, set: v => { state.monet = v; applyTheme(); } },
     'sw-reduce': { get: () => state.reduceMotion, set: v => { state.reduceMotion = v; applyTheme(); } },
   };
   Object.entries(toggles).forEach(([id, t]) => {
     const el = document.getElementById(id);
+    if (!el) return;
     const sync = () => el.classList.toggle('on', !!t.get());
     sync();
     el._sync = sync;
     el.addEventListener('click', () => { t.set(!t.get()); sync(); save(); });
     el.addEventListener('keydown', (e) => { if (e.key === ' ' || e.key === 'Enter') { e.preventDefault(); el.click(); } });
   });
-  state._syncSwitches = () => Object.values(toggles).forEach?.(() => {});
 }
 
 // ---------------------------------------------------------------------------
@@ -1134,6 +1135,7 @@ function syncAllParams() {
 // Picking files/folders/images
 // ---------------------------------------------------------------------------
 async function pickFolder() {
+  if (state.running) { toast('正在运行，完成后再换文件夹'); return; }
   if (!api) {
     const dir = prompt('文件夹路径（预览模式仅改文字）', state.indir || '/home/ye/Music');
     if (dir) { state.indir = dir.trim(); renderSettingsControls(); refreshFiles(); save(); }
@@ -1148,6 +1150,7 @@ async function pickFolder() {
 }
 
 async function pickFiles() {
+  if (state.running) { toast('正在运行，完成后再添加文件'); return; }
   if (!api) { toast('预览模式无法选择文件'); return; }
   try {
     const paths = await api.pickFiles();
@@ -1160,6 +1163,8 @@ async function pickFiles() {
       }
     }
     if (state.selected == null && state.files.length) state.selected = 0;
+    // 批量按整个文件夹处理；手动加的文件属于单曲选择模式
+    if (state.batch) { state.batch = false; renderSettingsControls(); }
     renderFiles();
     save();
     toast(added ? `已加入 ${added} 首` : '这些文件已经在列表里');
@@ -1257,7 +1262,11 @@ function moveDockIndicator() {
 // Save / load
 // ---------------------------------------------------------------------------
 function snapshot() {
-  const { files, running, images, sizes, seeds, seedHex, _syncSwitches, _setupProgress, ...persist } = state;
+  const {
+    files, running, images, sizes, seeds, seedHex,
+    defaultWall, _lastOut, _wallKey, _wallUrl, // 运行时缓存/大字符串，不入 settings.json
+    ...persist
+  } = state;
   return persist;
 }
 
@@ -1436,15 +1445,6 @@ async function init() {
     }
   });
 
-  // re-render file list when batch toggles from switch
-  const swBatch = $('#sw-batch');
-  if (swBatch) swBatch.addEventListener('click', () => setTimeout(renderFiles, 0));
-  const swKeep = $('#sw-keep-stems');
-  if (swKeep) swKeep.addEventListener('click', () => setTimeout(renderSettingsControls, 0));
-  const swMonet = $('#sw-monet');
-  if (swMonet) swMonet.addEventListener('click', () => setTimeout(() => renderSettingsControls(), 0));
-  const swReduce = $('#sw-reduce');
-  if (swReduce) swReduce.addEventListener('click', () => setTimeout(() => renderSettingsControls(), 0));
 }
 
 init();

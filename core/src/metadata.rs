@@ -413,24 +413,40 @@ fn id3_only_tags(comments: &[String]) -> Vec<(String, String)> {
     out
 }
 
+/// ID3v2.4 同步安全长度（7 位一字节，最高位恒 0）。
+fn id3_syncsafe(n: usize) -> [u8; 4] {
+    [
+        ((n >> 21) & 0x7F) as u8,
+        ((n >> 14) & 0x7F) as u8,
+        ((n >> 7) & 0x7F) as u8,
+        (n & 0x7F) as u8,
+    ]
+}
+
 fn id3_text_frame(id: &[u8; 4], text: &str) -> Vec<u8> {
     let mut body = vec![0x03u8]; // UTF-8
     body.extend_from_slice(text.as_bytes());
     let mut out = Vec::new();
     out.extend_from_slice(id);
-    out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    out.extend_from_slice(&id3_syncsafe(body.len()));
     out.extend_from_slice(&[0, 0]); // flags
     out.extend_from_slice(&body);
     out
 }
 
-/// 组一个 ID3v2.3 tag（作为 WAV 的 `id3 ` 块）。只装歌词类帧。
-fn build_id3v23(pairs: &[(String, String)]) -> Vec<u8> {
+/// 组一个 ID3v2.4 tag（作为 WAV 的 `id3 ` 块）。只装歌词类帧。
+///
+/// 之前写的是 v2.3 头 + UTF-8 文本编码（0x03）——v2.3 只允许 Latin-1/UTF-16，
+/// UTF-8 是 v2.4 才有的；且 v2.3 的帧长度是普通大端 u32，不是同步安全整数。
+/// 现在统一按 v2.4 写：UTF-8 + syncsafe 帧长/标签长度。
+/// SYLT 需要（encoding, lang, timestamp format, content type, descriptor,
+/// 若干 {text, 时间戳} 条目）结构，不能直接塞纯文本，形如 text frame 的
+/// SYLT 是畸形帧——暂时不写 SYLT（歌词仍走 USLT）。
+fn build_id3(pairs: &[(String, String)]) -> Vec<u8> {
     let mut frames = Vec::new();
     for (k, v) in pairs {
         let id: Option<[u8; 4]> = match k.as_str() {
             "LYRICS" | "UNSYNCEDLYRICS" | "UNSYNCED_LYRICS" => Some(*b"USLT"),
-            "SYNCEDLYRICS" => Some(*b"SYLT"),
             "COMPOSER" | "LYRICIST" => Some(*b"TCOM"),
             _ => None,
         };
@@ -442,7 +458,7 @@ fn build_id3v23(pairs: &[(String, String)]) -> Vec<u8> {
                 body.push(0);
                 body.extend_from_slice(v.as_bytes());
                 frames.extend_from_slice(&id);
-                frames.extend_from_slice(&(body.len() as u32).to_be_bytes());
+                frames.extend_from_slice(&id3_syncsafe(body.len()));
                 frames.extend_from_slice(&[0, 0]);
                 frames.extend_from_slice(&body);
             } else {
@@ -453,17 +469,11 @@ fn build_id3v23(pairs: &[(String, String)]) -> Vec<u8> {
     if frames.is_empty() {
         return Vec::new();
     }
-    // ID3v2.3 header: "ID3" + ver(2) + flags(1) + 同步安全长度(4)
-    let size = frames.len() as u32;
-    let ss = [
-        ((size >> 21) & 0x7F) as u8,
-        ((size >> 14) & 0x7F) as u8,
-        ((size >> 7) & 0x7F) as u8,
-        (size & 0x7F) as u8,
-    ];
+    // ID3v2.4 header: "ID3" + ver(2) + flags(1) + 同步安全长度(4)
+    let ss = id3_syncsafe(frames.len());
     let mut out = Vec::new();
     out.extend_from_slice(b"ID3");
-    out.extend_from_slice(&[0x03, 0x00, 0x00]);
+    out.extend_from_slice(&[0x04, 0x00, 0x00]);
     out.extend_from_slice(&ss);
     out.extend_from_slice(&frames);
     out
@@ -508,6 +518,7 @@ pub fn inject_into_wav(path: &Path, source: Option<&Path>) -> Result<()> {
     // LIST/INFO 主体
     let mut info = Vec::new();
     info.extend_from_slice(b"INFO");
+    let mut seen_info_keys: Vec<[u8; 4]> = Vec::new();
     for c in &comments {
         let Some((k, v)) = c.split_once('=') else {
             continue;
@@ -516,6 +527,11 @@ pub fn inject_into_wav(path: &Path, source: Option<&Path>) -> Result<()> {
             if v.is_empty() {
                 continue;
             }
+            // ARTIST 与 ALBUMARTIST 都映射到 IART：同一个键只写一次，避免重复 IART
+            if seen_info_keys.contains(&key) {
+                continue;
+            }
+            seen_info_keys.push(key);
             let mut val = v.as_bytes().to_vec();
             val.push(0); // INFO 值是 NUL 结尾字符串
             info.extend_from_slice(&riff_chunk(&key, &val));
@@ -530,7 +546,7 @@ pub fn inject_into_wav(path: &Path, source: Option<&Path>) -> Result<()> {
     // 歌词类 → id3 块（WAV 的 ID3 约定就是四字键 "id3 "）
     let pairs = id3_only_tags(&comments);
     if !pairs.is_empty() {
-        let id3 = build_id3v23(&pairs);
+        let id3 = build_id3(&pairs);
         if !id3.is_empty() {
             extra.extend_from_slice(&riff_chunk(b"id3 ", &id3));
         }
@@ -738,7 +754,7 @@ mod tests {
         )];
         let pairs = id3_only_tags(&tags_from_blocks(&blocks));
         assert_eq!(pairs.len(), 1);
-        let id3 = build_id3v23(&pairs);
+        let id3 = build_id3(&pairs);
         assert!(id3.starts_with(b"ID3"));
         assert!(id3.windows(4).any(|w| w == b"USLT"));
         assert!(id3.windows(5).any(|w| w == b"hello"));
@@ -773,7 +789,7 @@ mod tests {
             keys.contains(&"COMPOSER"),
             "COMPOSER-eng 没被认出来：{keys:?}"
         );
-        let id3 = build_id3v23(&pairs);
+        let id3 = build_id3(&pairs);
         assert!(id3.windows(4).any(|w| w == b"USLT"));
         assert!(id3.windows(5).any(|w| w == b"hello"));
         assert!(id3.windows(4).any(|w| w == b"TCOM"));
