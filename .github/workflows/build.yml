@@ -256,14 +256,25 @@ jobs:
           name: upmix-windows
           path: rust-art
 
-      - uses: actions/download-artifact@v4
-        with:
-          name: upmix-linux
-          path: rust-linux-art
-
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+
+      - name: 预取模型（Windows artifact 不带 models，跨系统下 Linux artifact 在 Windows runner 上解包会失败）
+        shell: bash
+        run: |
+          set -eux
+          mkdir -p models-win
+          ok=0
+          for i in 1 2 3 4; do
+            if ./rust-art/target/release/upmix-core.exe --prepare-model --outdir models-win; then ok=1; break; fi
+            echo "prepare-model 第 $i 次失败，10 秒后重试"
+            sleep 10
+          done
+          test "$ok" -eq 1
+          test -f models-win/manifest.json
+          test -n "$(find models-win -maxdepth 1 -type f ! -name manifest.json -print -quit)"
+          ls -la models-win | head -5
 
       - name: 安装 npm 依赖（含 electron）
         working-directory: desktop
@@ -284,8 +295,7 @@ jobs:
           set -eux
           CORE=$(find rust-art -type f -name 'upmix-core.exe' -print -quit)
           FF=$(find rust-art -type f -name 'ffmpeg.exe' -print -quit)
-          # Windows artifact 不带模型：用 Linux artifact 里同一份平台无关的 models
-          MODELS=$(find rust-linux-art -type d -name models -print -quit)
+          MODELS=models-win
           test -n "$CORE" && test -n "$FF" && test -n "$MODELS"
           R="desktop/dist/Upmix-win32-x64/resources/bin"
           mkdir -p "$R/models"
