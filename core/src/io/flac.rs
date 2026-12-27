@@ -354,9 +354,10 @@ fn insert_seektable(data: &mut Vec<u8>, block_size: u64) {
     let mut k = 0usize;
     while k < frames.len() {
         let (sample, pos) = frames[k];
-        payload.extend_from_slice(&sample.to_le_bytes());
-        payload.extend_from_slice(&((pos - audio_start) as u64).to_le_bytes());
-        payload.extend_from_slice(&(block_size.min(u16::MAX as u64) as u16).to_le_bytes());
+        // FLAC SEEKTABLE 是大端序（误写小端会变成天文数字的 sample/offset）。
+        payload.extend_from_slice(&sample.to_be_bytes());
+        payload.extend_from_slice(&((pos - audio_start) as u64).to_be_bytes());
+        payload.extend_from_slice(&(block_size.min(u16::MAX as u64) as u16).to_be_bytes());
         k += stride;
     }
     let nblocks = blocks.len() + 1;
