@@ -93,69 +93,65 @@ fn flac_cli_available() -> bool {
 /// Encode through the reference `flac` CLI (raw PCM on stdin).
 fn write_cli(path: &Path, buf: &AudioBuffer) -> Result<()> {
     let bits = buf.bits_per_sample;
-    // 原始 PCM 的样本宽度是**整字节向上取整**（flac 的原始读取器就是这么算的），
-    // 所以写 div_ceil 而不是 bits/8。
-    //
-    // 注意：flac CLI 本身只接受 `--bps` 8/16/24/32，其他位深（12/20bit）它会直接
-    // 报 “invalid bits per sample” 退出，由 write() 回退到内置编码器——所以对上面
-    // 那四个值来说，div_ceil 和 bits/8 是等价的。写成 div_ceil 只是为了不在这个
-    // 位置留一个“只有碰巧才对”的表达式。
     let bps = (bits as usize).div_ceil(8);
     let channels = buf.num_channels();
-    let mut child = Command::new("flac")
-        .args([
-            "-f",
-            "--silent",
-            "--force-raw-format",
-            "--endian=little",
-            "--sign=signed",
-            "--channels",
-            &channels.to_string(),
-            "--bps",
-            &bits.to_string(),
-            "--sample-rate",
-            &buf.sample_rate.to_string(),
-            "-o",
-        ])
-        .arg(path)
-        .arg("-")
-        .stdin(Stdio::piped())
-        .spawn()
-        .context("spawning flac CLI")?;
-    let write_res: Result<()> = (|| {
-        let stdin = child.stdin.as_mut().expect("piped stdin");
+    // flac CLI 从 stdin 读原始 PCM 时不知道总长度：不会写 SEEKTABLE（很多播放器靠它秒 seek，
+    // 缺了会拖进度条失败/回到开头）。先把 PCM 落成临时 raw 文件，再让 flac 按文件输入
+    // （文件输入时 flac 自动生成 SEEKTABLE + PADDING），最后删掉临时文件。
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let raw = std::env::temp_dir().join(format!("upmix-flac-{}-{nanos}.pcm", std::process::id()));
+    let res: Result<()> = (|| {
+        let mut f = std::io::BufWriter::new(
+            std::fs::File::create(&raw).with_context(|| format!("creating {}", raw.display()))?,
+        );
         let n = buf.num_frames();
         let batch: usize = 8192;
         let mut chunk: Vec<u8> = Vec::with_capacity(batch * channels * bps.max(1));
-        for f in 0..n {
+        for fr in 0..n {
             for ch in 0..channels {
-                let v = AudioBuffer::quantize_sample(buf.data[ch][f], bits);
+                let v = AudioBuffer::quantize_sample(buf.data[ch][fr], bits);
                 chunk.extend_from_slice(&v.to_le_bytes()[..bps]);
             }
-            if f % batch == batch - 1 {
-                stdin.write_all(&chunk).context("writing PCM to flac")?;
+            if fr % batch == batch - 1 {
+                f.write_all(&chunk).context("writing raw PCM temp for flac")?;
                 chunk.clear();
             }
         }
         if !chunk.is_empty() {
-            stdin.write_all(&chunk).context("writing PCM to flac")?;
+            f.write_all(&chunk).context("writing raw PCM temp for flac")?;
+        }
+        f.flush().context("flushing raw PCM temp")?;
+        drop(f);
+        let status = Command::new("flac")
+            .args([
+                "-f",
+                "--silent",
+                "--force-raw-format",
+                "--endian=little",
+                "--sign=signed",
+                "--channels",
+                &channels.to_string(),
+                "--bps",
+                &bits.to_string(),
+                "--sample-rate",
+                &buf.sample_rate.to_string(),
+                "-o",
+            ])
+            .arg(path)
+            .arg(&raw)
+            .stdin(Stdio::null())
+            .status()
+            .context("spawning flac CLI")?;
+        if !status.success() {
+            bail!("flac CLI exited with {status}");
         }
         Ok(())
     })();
-    drop(child.stdin.take());
-    if let Err(e) = write_res {
-        // 写 stdin 失败（flac 提前退出/磁盘满/管道断裂）时，flac 子进程可能还活着
-        // 且仍持有 -o path。必须 kill + wait，否则回退到内置编码器时两个进程
-        // 并发写同一个输出文件，还会留下僵尸进程。
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(e);
-    }
-    let status = child.wait().context("waiting for flac CLI")?;
-    if !status.success() {
-        bail!("flac CLI exited with {status}");
-    }
-    Ok(())
+    let _ = std::fs::remove_file(&raw);
+    res
 }
 
 /// Serialize. `source` (the input file) carries FLAC metadata — tags, lyrics,
@@ -236,13 +232,158 @@ fn write_enc(path: &Path, buf: &AudioBuffer) -> Result<()> {
     let stream = flacenc::encode_with_fixed_block_size(&config, source, config.block_size)
         .map_err(|e| anyhow::anyhow!("flac encode error: {}", e))?;
 
+    let block_size = config.block_size as u64;
     let mut sink = flacenc::bitsink::ByteSink::new();
     stream
         .write(&mut sink)
         .map_err(|e| anyhow::anyhow!("flac serialize error: {e:?}"))?;
-    std::fs::write(path, sink.as_slice())
-        .with_context(|| format!("writing FLAC {}", path.display()))?;
+    let mut out = sink.as_slice().to_vec();
+    // 内置编码器不写 SEEKTABLE；插入后再交给 metadata 注入（它会原样保留此块）。
+    insert_seektable(&mut out, block_size);
+    std::fs::write(path, &out).with_context(|| format!("writing FLAC {}", path.display()))?;
     Ok(())
+}
+
+
+/// FLAC 帧头 CRC-8（多项式 x^8+x^2+x+1 = 0x07）。
+fn flac_crc8(bytes: &[u8]) -> u8 {
+    let mut crc = 0u8;
+    for &b in bytes {
+        crc ^= b;
+        for _ in 0..8 {
+            crc = if crc & 0x80 != 0 { (crc << 1) ^ 0x07 } else { crc << 1 };
+        }
+    }
+    crc
+}
+
+/// 给内置编码器（flacenc）产出的 FLAC 插入 SEEKTABLE（它自己不写）。
+/// 很多播放器缺 seektable 时拖进度条失败/回到开头。
+/// 做法：扫描首帧起点（帧头 CRC8 + 帧序号连续校验防误命中），按固定块大小生成
+/// 约 100 个 seek point，插在 STREAMINFO 后（流内偏移以首帧为 0，仍旧有效）。
+fn insert_seektable(data: &mut Vec<u8>, block_size: u64) {
+    if block_size == 0 || data.len() < 8 || &data[0..4] != b"fLaC" {
+        return;
+    }
+    let mut blocks: Vec<(u8, Vec<u8>)> = Vec::new();
+    let mut p = 4usize;
+    loop {
+        if p + 4 > data.len() {
+            return;
+        }
+        let h = data[p];
+        let last = h & 0x80 != 0;
+        let t = h & 0x7F;
+        let len =
+            ((data[p + 1] as usize) << 16) | ((data[p + 2] as usize) << 8) | data[p + 3] as usize;
+        if p + 4 + len > data.len() {
+            return;
+        }
+        blocks.push((t, data[p + 4..p + 4 + len].to_vec()));
+        p += 4 + len;
+        if last {
+            break;
+        }
+    }
+    let audio_start = p;
+    if blocks.first().map(|(t, _)| *t != 0).unwrap_or(true) {
+        return;
+    }
+    if blocks.iter().any(|(t, _)| *t == 3) {
+        return;
+    }
+
+    let mut frames: Vec<(u64, usize)> = Vec::new();
+    let mut i = audio_start;
+    while i + 8 <= data.len() {
+        let mut ok = false;
+        if data[i] == 0xFF && (data[i + 1] & 0xFE) == 0xF8 {
+            let b = data[i + 4];
+            let seqlen: usize = if b < 0x80 {
+                1
+            } else if (0xC0..0xE0).contains(&b) {
+                2
+            } else if (0xE0..0xF0).contains(&b) {
+                3
+            } else if (0xF0..0xF8).contains(&b) {
+                4
+            } else if (0xF8..0xFC).contains(&b) {
+                5
+            } else if b < 0xFE {
+                6
+            } else {
+                7
+            };
+            let bs_code = data[i + 2] >> 4;
+            let sr_code = data[i + 2] & 0x0F;
+            let mut q = i + 4 + seqlen;
+            if bs_code == 6 {
+                q += 1;
+            } else if bs_code == 7 {
+                q += 2;
+            }
+            if sr_code == 12 {
+                q += 1;
+            } else if sr_code == 13 || sr_code == 14 {
+                q += 2;
+            }
+            if q < data.len() && flac_crc8(&data[i..q]) == data[q] {
+                // 固定块大小编码：UTF-8 编码的是帧序号，必须等于已找到帧数。
+                let mask: u8 = if seqlen >= 7 { 0 } else { 0xFFu8 >> (seqlen + 1) };
+                let mut num = (b & mask) as u64;
+                for k in 1..seqlen {
+                    num = (num << 6) | (data[i + 4 + k] & 0x3F) as u64;
+                }
+                if num == frames.len() as u64 {
+                    let sample = (frames.len() as u64).saturating_mul(block_size);
+                    frames.push((sample, i));
+                    i = q + 1;
+                    ok = true;
+                }
+            }
+        }
+        if !ok {
+            i += 1;
+        }
+    }
+    if frames.len() < 2 {
+        return;
+    }
+    let stride = (frames.len() / 100).max(1);
+    let mut payload: Vec<u8> = Vec::new();
+    let mut k = 0usize;
+    while k < frames.len() {
+        let (sample, pos) = frames[k];
+        payload.extend_from_slice(&sample.to_le_bytes());
+        payload.extend_from_slice(&((pos - audio_start) as u64).to_le_bytes());
+        payload.extend_from_slice(&(block_size.min(u16::MAX as u64) as u16).to_le_bytes());
+        k += stride;
+    }
+    let nblocks = blocks.len() + 1;
+    let mut out: Vec<u8> = Vec::with_capacity(data.len() + 4 + payload.len());
+    out.extend_from_slice(b"fLaC");
+    let mut idx = 0usize;
+    {
+        let mut push_block = |out: &mut Vec<u8>, t: u8, body: &[u8], last: bool| {
+            out.push((if last { 0x80 } else { 0 }) | (t & 0x7F));
+            out.extend_from_slice(&[
+                (body.len() >> 16) as u8,
+                (body.len() >> 8) as u8,
+                body.len() as u8,
+            ]);
+            out.extend_from_slice(body);
+        };
+        idx += 1;
+        push_block(&mut out, 0, &blocks[0].1, idx == nblocks);
+        idx += 1;
+        push_block(&mut out, 3, &payload, idx == nblocks);
+        for (t, body) in blocks.iter().skip(1) {
+            idx += 1;
+            push_block(&mut out, *t, body, idx == nblocks);
+        }
+    }
+    out.extend_from_slice(&data[audio_start..]);
+    *data = out;
 }
 
 #[cfg(test)]

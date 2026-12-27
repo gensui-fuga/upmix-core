@@ -1,9 +1,9 @@
 [workspace]
 resolver = "2"
-members = ["core", "cli", "gui", "tui"]
+members = ["core", "cli", "tui"]
 
 [workspace.package]
-version = "2.0.2"
+version = "2.0.3"
 edition = "2021"
 license = "MIT"
 rust-version = "1.82"

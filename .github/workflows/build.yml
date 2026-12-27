@@ -181,15 +181,13 @@ jobs:
         with:
           name: upmix-linux
           path: |
-            target/release/upmix-gui
             target/release/upmix-core
             target/release/upmix-tui
             dist-ffmpeg
             models/*
 
   desktop-linux:
-    # 新界面：Electron + Chromium Web 前端（旧 upmix-gui 仍在 linux job 构建，互不影响）。
-    # 范围固定为 Linux x64：Windows 仍只有旧的 egui legacy GUI，没有 Electron 包（README 已注明）。
+    # 新界面：Electron + Chromium Web 前端（Linux x64 打包）。Windows 版见 desktop-windows。
     runs-on: ubuntu-24.04
     needs: [linux]
     steps:
@@ -245,6 +243,63 @@ jobs:
         with:
           name: upmix-desktop-linux
           path: upmix-desktop-linux-x64.tar.gz
+
+  desktop-windows:
+    # 新界面 Windows 打包（旧 egui GUI 已从 core 移除：所有平台 GUI 都是 Electron 的 Upmix）。
+    runs-on: windows-latest
+    needs: [windows]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: upmix-windows
+          path: rust-art
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: 安装 npm 依赖（含 electron）
+        working-directory: desktop
+        run: npm ci --no-audit --no-fund
+
+      - name: 打包 Electron 应用（Windows）
+        working-directory: desktop
+        shell: bash
+        run: |
+          set -eux
+          npx @electron/packager . Upmix --platform=win32 --arch=x64 --out=dist --overwrite \
+            --asar --ignore='^/(dist|node_modules|renderer/preview-assets)($|/)|\.log$'
+          ls -la dist
+
+      - name: 放进 Rust 核心、ffmpeg 与分离模型
+        shell: bash
+        run: |
+          set -eux
+          CORE=$(find rust-art -type f -name 'upmix-core.exe' -print -quit)
+          FF=$(find rust-art -type f -name 'ffmpeg.exe' -print -quit)
+          MODELS=$(find rust-art -type d -name models -print -quit)
+          test -n "$CORE" && test -n "$FF" && test -n "$MODELS"
+          R="desktop/dist/Upmix-win32-x64/resources/bin"
+          mkdir -p "$R/models"
+          cp "$CORE" "$R/upmix-core.exe"
+          cp "$FF" "$R/ffmpeg.exe"
+          cp -a "$MODELS/." "$R/models/"
+          test -f "$R/models/manifest.json"
+
+      - name: 压缩
+        shell: bash
+        run: |
+          set -eux
+          (cd desktop/dist && 7z a -bso0 -bsp0 "$GITHUB_WORKSPACE/upmix-desktop-windows-x64.zip" Upmix-win32-x64) || \
+          (cd desktop/dist && 7z a "$GITHUB_WORKSPACE/upmix-desktop-windows-x64.zip" Upmix-win32-x64)
+          ls -la upmix-desktop-windows-x64.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: upmix-desktop-windows
+          path: upmix-desktop-windows-x64.zip
 
   windows:
     # ort 没有 x86_64-pc-windows-gnu 的预编译库，必须用 MSVC 原生构建。
@@ -429,7 +484,7 @@ jobs:
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [linux, windows, wine-auto-batch, desktop-linux]
+    needs: [linux, windows, wine-auto-batch, desktop-linux, desktop-windows]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -440,33 +495,27 @@ jobs:
         run: |
           set -eux
           # download-artifact 会保留上传时的目录结构，用 find 定位，不猜路径。
-          GUI=$(find upmix-linux -type f -name upmix-gui -print -quit)
           CORE=$(find upmix-linux -type f -name upmix-core -print -quit)
           TUI=$(find upmix-linux -type f -name upmix-tui -print -quit)
           LFF=$(find upmix-linux -type f \( -name 'ffmpeg' -o -name 'dist-ffmpeg' -o -name 'ffmpeg-*' \) -print -quit)
-          test -n "$GUI" && test -n "$CORE" && test -n "$TUI" && test -n "$LFF"
-          chmod +x "$GUI" "$CORE" "$TUI" "$LFF"
-          LDIR=$(dirname "$GUI")
-          # 旧 egui GUI 改名 legacy：2.x 起主 GUI 是 Electron 的 Upmix（upmix-desktop-*.tar.gz）
-          mv "$GUI" "$LDIR/upmix-gui-legacy"
+          test -n "$CORE" && test -n "$TUI" && test -n "$LFF"
+          chmod +x "$CORE" "$TUI" "$LFF"
+          LDIR=$(dirname "$CORE")
           cp "$LFF" "$LDIR/ffmpeg"
           # 模型是平台无关的 ONNX，两个包共用同一份。
           MODELS=$(find upmix-linux -type d -name models | head -1)
           test -n "$MODELS"
           cp -r "$MODELS" "$LDIR/models"
           (cd "$LDIR" && tar czf "$GITHUB_WORKSPACE/upmix-core-linux-x86_64.tar.gz" \
-             upmix-gui-legacy upmix-core upmix-tui ffmpeg models)
+             upmix-core upmix-tui ffmpeg models)
 
           WFF=$(find upmix-windows -type f -name 'ffmpeg.exe' -print -quit)
-          WGUI=$(find upmix-windows -type f -name 'upmix-gui.exe' -print -quit)
           WCORE=$(find upmix-windows -type f -name 'upmix-core.exe' -print -quit)
           # 先判空再取 dirname：`dirname ""` 会输出 `.`，旧写法 `test -n "$WDIR"`
           # 永远通过，找不到主程序时会把 zip 打在 workspace 根而不是在这里失败。
           test -n "$WGUI" && test -n "$WCORE" && test -n "$WFF"
           WDIR=$(dirname "$WGUI")
-          test -f "$WDIR/upmix-gui.exe" && test -f "$WDIR/upmix-core.exe"
-          # 同样把旧 egui GUI 改名 legacy（Windows 暂无 Electron 打包）
-          mv "$WGUI" "$WDIR/upmix-gui-legacy.exe"
+          test -f "$WDIR/upmix-core.exe"
           # ffmpeg.exe 在 artifact 根目录，不在 target/release 里，得手动放过去。
           cp "$WFF" "$WDIR/ffmpeg.exe"
           cp -r "$MODELS" "$WDIR/models"
@@ -476,6 +525,9 @@ jobs:
           DTAR=$(find upmix-desktop-linux -type f -name 'upmix-desktop-linux-x64.tar.gz' | head -1)
           test -n "$DTAR"
           cp "$DTAR" "$GITHUB_WORKSPACE/upmix-desktop-linux-x64.tar.gz"
+          DWZIP=$(find upmix-desktop-windows -type f -name 'upmix-desktop-windows-x64.zip' | head -1)
+          test -n "$DWZIP"
+          cp "$DWZIP" "$GITHUB_WORKSPACE/upmix-desktop-windows-x64.zip"
           ls -la "$GITHUB_WORKSPACE"/*.tar.gz "$GITHUB_WORKSPACE"/*.zip
 
       - uses: softprops/action-gh-release@v2
@@ -485,3 +537,4 @@ jobs:
             upmix-core-linux-x86_64.tar.gz
             upmix-core-windows-x86_64.zip
             upmix-desktop-linux-x64.tar.gz
+            upmix-desktop-windows-x64.zip

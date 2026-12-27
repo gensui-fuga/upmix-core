@@ -20,11 +20,11 @@
 
 | 平台 | 文件 | 里面有什么 |
 |---|---|---|
-| Windows | `upmix-core-windows-x86_64.zip` | `upmix-gui-legacy.exe` / `upmix-core.exe` / `upmix-tui.exe` / `ffmpeg.exe` / `models/` |
-| Linux | `upmix-core-linux-x86_64.tar.gz` | `upmix-gui-legacy` / `upmix-core` / `upmix-tui` / `ffmpeg` / `models/` |
+| Windows | `upmix-core-windows-x86_64.zip` | `upmix-core.exe` / `upmix-tui.exe` / `ffmpeg.exe` / `models/` |
+| Linux | `upmix-core-linux-x86_64.tar.gz` | `upmix-core` / `upmix-tui` / `ffmpeg` / `models/` |
 | Linux（新界面） | `upmix-desktop-linux-x64.tar.gz` | `Upmix-linux-x64/Upmix` — Electron + Chromium Web 前端，内含 `upmix-core` / `ffmpeg` / `models/` |
 
-新界面（Electron）在单独的 `upmix-desktop-linux-x64.tar.gz`：解压后运行 `Upmix-linux-x64/Upmix`。`upmix-core-*` 包里旧的 egui GUI 已改名 `upmix-gui-legacy`（Windows 暂未打包 Electron 界面，只有 legacy GUI）。
+图形界面（Electron 新版）在单独的桌面包里：Linux `upmix-desktop-linux-x64.tar.gz`（解压后运行 `Upmix-linux-x64/Upmix`），Windows `upmix-desktop-windows-x64.zip`（解压后运行 `Upmix-win32-x64\Upmix.exe`）。旧 egui GUI 已从仓库与发行包中全部移除。
 
 > **重要**：`ffmpeg` 和 `models/` 必须和程序**放在同一个目录**。
 > 程序会自动找身边的 ffmpeg 来解码 mp3/m4a/ogg，并从这里加载分离模型——不联网。
@@ -43,7 +43,6 @@
 - **接入**：调用 Rust `upmix-core`（快速 STFT / 自动分离），`--progress` JSON 进度、实时状态行、可取消；设置持久化到 `userData/settings.json`
 - 下载 `upmix-desktop-linux-x64.tar.gz`，解压后运行 `Upmix-linux-x64/Upmix`
 - 源码在 `desktop/`：`cd desktop && npm install && UPMIX_CORE=../target/release/upmix-core npm start`
-- 旧 egui GUI 改名为 `upmix-gui-legacy`（仅兼容保留）
 
 ---
 
@@ -68,7 +67,7 @@
 
 ## 使用方法
 
-### 旧图形界面（`upmix-gui-legacy`，egui）
+### 旧图形界面（egui，已移除）
 
 **这是最省事的方式。**
 
