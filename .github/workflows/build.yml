@@ -529,8 +529,8 @@ jobs:
           WCORE=$(find upmix-windows -type f -name 'upmix-core.exe' -print -quit)
           # 先判空再取 dirname：`dirname ""` 会输出 `.`，旧写法 `test -n "$WDIR"`
           # 永远通过，找不到主程序时会把 zip 打在 workspace 根而不是在这里失败。
-          test -n "$WGUI" && test -n "$WCORE" && test -n "$WFF"
-          WDIR=$(dirname "$WGUI")
+          test -n "$WCORE" && test -n "$WFF"
+          WDIR=$(dirname "$WCORE")
           test -f "$WDIR/upmix-core.exe"
           # ffmpeg.exe 在 artifact 根目录，不在 target/release 里，得手动放过去。
           cp "$WFF" "$WDIR/ffmpeg.exe"
