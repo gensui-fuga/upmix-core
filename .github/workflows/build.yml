@@ -256,6 +256,11 @@ jobs:
           name: upmix-windows
           path: rust-art
 
+      - uses: actions/download-artifact@v4
+        with:
+          name: upmix-linux
+          path: rust-linux-art
+
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -279,7 +284,8 @@ jobs:
           set -eux
           CORE=$(find rust-art -type f -name 'upmix-core.exe' -print -quit)
           FF=$(find rust-art -type f -name 'ffmpeg.exe' -print -quit)
-          MODELS=$(find rust-art -type d -name models -print -quit)
+          # Windows artifact 不带模型：用 Linux artifact 里同一份平台无关的 models
+          MODELS=$(find rust-linux-art -type d -name models -print -quit)
           test -n "$CORE" && test -n "$FF" && test -n "$MODELS"
           R="desktop/dist/Upmix-win32-x64/resources/bin"
           mkdir -p "$R/models"
