@@ -763,6 +763,20 @@ fn preprocess_to_flac(cli: &Cli, input: &Path) -> Result<Option<PathBuf>> {
     if matches!(ext.as_str(), "mp3" | "m4a" | "aac" | "ogg" | "opus" | "wma") && buf.bits_per_sample > 16 {
         buf.bits_per_sample = 16;
     }
+    // 关键：读入走 ffmpeg 降级时固定按 24-bit 出样本。若源本来是 16-bit（酷狗解密出来的
+    // "flac" 常见），解码值会被左移 8 位——低 8 位全为 0。把位深降回真实有效位深，
+    // 否则预处理生成的 temp FLAC 是 24-bit，最终 5.1 FLAC 体积多 1.5 倍还会因低位噪声压不动
+    // （用户实测 22MB→237MB，异常的是别的歌 ~2 倍）。
+    if buf.bits_per_sample == 24 && buf.bits_per_sample <= 24 {
+        let s = AudioBuffer::scale(24);
+        let low7 = buf
+            .data
+            .iter()
+            .all(|ch| ch.iter().all(|v| ((*v * s).round() as i64 & 0xFF) == 0));
+        if low7 && !buf.data.iter().all(|ch| ch.iter().all(|v| v.abs() < 1e-12)) {
+            buf.bits_per_sample = 16;
+        }
+    }
     if buf.num_channels() == 0 {
         bail!("输入 {} 解码后没有声道", input.display());
     }

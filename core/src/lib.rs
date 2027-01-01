@@ -85,7 +85,24 @@ pub mod fileio {
             .output();
         match out {
             Ok(o) if o.status.success() => {
-                wav::read(&tmp).with_context(|| format!("reading ffmpeg output for {}", path.display()))
+                let mut b = wav::read(&tmp)
+                    .with_context(|| format!("reading ffmpeg output for {}", path.display()))?;
+                // ffmpeg 降级固定 pcm_s24le：16-bit 源（含酷狗解密出的不标准 16-bit "flac"）
+                // 会被左移 8 位变 24-bit。若所有样本低 8 位都是 0，就是假 24-bit → 还原 16-bit；
+                // 否则后续输出 5.1 FLAC 会变 24-bit：体积 ×1.5 且低位噪声让 FLAC 压不动
+                // （实测 22MB→237MB 的异常文件就是这么来的）。
+                if b.bits_per_sample == 24 {
+                    let s = crate::io::pcm::AudioBuffer::scale(24);
+                    let low8_zero = b
+                        .data
+                        .iter()
+                        .all(|ch| ch.iter().all(|v| ((*v * s).round() as i64 & 0xFF) == 0));
+                    let silent = b.data.iter().all(|ch| ch.iter().all(|v| v.abs() < 1e-12));
+                    if low8_zero && !silent {
+                        b.bits_per_sample = 16;
+                    }
+                }
+                Ok(b)
             }
             Ok(o) => {
                 // 旧实现把 ffmpeg 的 stderr 捕获后直接丢弃，只给一句“解不开”。
