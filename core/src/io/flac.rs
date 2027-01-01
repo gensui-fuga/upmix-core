@@ -187,6 +187,15 @@ pub fn write(path: &Path, buf: &AudioBuffer, source: Option<&Path>) -> Result<()
             ),
         }
     }
+    // Windows 发行包没有 flac CLI，但自带 ffmpeg：其 flac 编码器输出完全标准的帧号/块大小
+    // （flacenc 0.5.1 最后一帧写 blocksize code 7，flac -t 会告警「可能不可 seek」，
+    // 个别播放器播到结尾卡住/拖动跳回开头）。16/24-bit 优先 ffmpeg，再退回 flacenc。
+    if !encoded && matches!(buf.bits_per_sample, 16 | 24) {
+        match write_ffmpeg(path, buf) {
+            Ok(()) => encoded = true,
+            Err(e) => eprintln!("warning: ffmpeg FLAC 编码失败（{e}），退回内置 flacenc"),
+        }
+    }
     if !encoded {
         let lowered;
         let work = if buf.bits_per_sample > 24 {
@@ -244,6 +253,108 @@ fn write_enc(path: &Path, buf: &AudioBuffer) -> Result<()> {
     Ok(())
 }
 
+
+/// 用 ffmpeg 的 flac 编码器（16/24-bit）；输出后再补 SEEKTABLE。
+fn write_ffmpeg(path: &Path, buf: &AudioBuffer) -> Result<()> {
+    let bits = buf.bits_per_sample;
+    let (fmt, bps): (&str, usize) = match bits {
+        16 => ("s16le", 2),
+        24 => ("s24le", 3),
+        _ => bail!("write_ffmpeg 只处理 16/24-bit"),
+    };
+    let ff = crate::fileio::ffmpeg_path();
+    let probe = Command::new(&ff)
+        .arg("-version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    if !probe.map(|s| s.success()).unwrap_or(false) {
+        bail!("ffmpeg 不可用（{}）", ff.display());
+    }
+    let channels = buf.num_channels();
+    let mut child = Command::new(&ff)
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            fmt,
+            "-ar",
+        ])
+        .arg(buf.sample_rate.to_string())
+        .args(["-ac", &channels.to_string(), "-i", "-", "-c:a", "flac", "-compression_level", "5", "-f", "flac"])
+        .arg(path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("spawning ffmpeg flac encoder")?;
+    let write_res: Result<()> = (|| {
+        let stdin = child.stdin.as_mut().expect("piped stdin");
+        let n = buf.num_frames();
+        let batch = 8192usize;
+        let mut chunk: Vec<u8> = Vec::with_capacity(batch * channels * bps);
+        for fr in 0..n {
+            for ch in 0..channels {
+                let v = AudioBuffer::quantize_sample(buf.data[ch][fr], bits);
+                chunk.extend_from_slice(&v.to_le_bytes()[..bps]);
+            }
+            if fr % batch == batch - 1 {
+                stdin.write_all(&chunk).context("writing PCM to ffmpeg")?;
+                chunk.clear();
+            }
+        }
+        if !chunk.is_empty() {
+            stdin.write_all(&chunk).context("writing PCM to ffmpeg")?;
+        }
+        Ok(())
+    })();
+    drop(child.stdin.take());
+    if let Err(e) = write_res {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(e);
+    }
+    let out = child.wait_with_output().context("waiting for ffmpeg")?;
+    if !out.status.success() {
+        bail!(
+            "ffmpeg 退出失败：{}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    // ffmpeg 的 flac muxer 默认不写 SEEKTABLE：读回补上（扫描全帧，覆盖整首）。
+    let mut bytes =
+        std::fs::read(path).with_context(|| format!("reading {} for seektable", path.display()))?;
+    if let Some(bs) = streaminfo_block_size(&bytes) {
+        insert_seektable(&mut bytes, bs);
+        std::fs::write(path, &bytes).with_context(|| format!("writing {}", path.display()))?;
+    }
+    Ok(())
+}
+
+/// 从 STREAMINFO 读块大小（min==max 时取之，否则取 max）。
+fn streaminfo_block_size(data: &[u8]) -> Option<u64> {
+    if data.len() < 42 || &data[0..4] != b"fLaC" {
+        return None;
+    }
+    if (data[4] & 0x7F) != 0 {
+        return None;
+    }
+    let len = ((data[5] as usize) << 16) | ((data[6] as usize) << 8) | data[7] as usize;
+    if len < 18 || data.len() < 8 + len {
+        return None;
+    }
+    let min_bs = u16::from_be_bytes([data[8], data[9]]) as u64;
+    let max_bs = u16::from_be_bytes([data[10], data[11]]) as u64;
+    if min_bs > 0 && min_bs == max_bs {
+        Some(min_bs)
+    } else if max_bs > 0 {
+        Some(max_bs)
+    } else {
+        None
+    }
+}
 
 /// FLAC 帧头 CRC-8（多项式 x^8+x^2+x+1 = 0x07）。
 fn flac_crc8(bytes: &[u8]) -> u8 {
@@ -329,12 +440,34 @@ fn insert_seektable(data: &mut Vec<u8>, block_size: u64) {
             }
             if q < data.len() && flac_crc8(&data[i..q]) == data[q] {
                 // 固定块大小编码：UTF-8 编码的是帧序号，必须等于已找到帧数。
-                let mask: u8 = if seqlen >= 7 { 0 } else { 0xFFu8 >> (seqlen + 1) };
+                // 1 字节帧号是 0xxxxxxx（7 位全有效）：旧掩码 0xFF>>(1+1)=0x3F 把 64..127
+                // 变成 0，扫描在第 64 帧停住 → SEEKTABLE 只覆盖前 6 秒，拖过 6 秒就跳回开头。
+                let mask: u8 = if seqlen == 1 {
+                    0x7F
+                } else if seqlen >= 7 {
+                    0
+                } else {
+                    0xFFu8 >> (seqlen + 1)
+                };
                 let mut num = (b & mask) as u64;
                 for k in 1..seqlen {
                     num = (num << 6) | (data[i + 4 + k] & 0x3F) as u64;
                 }
-                if num == frames.len() as u64 {
+                // 帧块大小校验（防帧内假同步 + CRC8 碰巧通过）：0 非法、不得超过固定块大小。
+                let bs_ok = match bs_code {
+                    0 => false,
+                    1 => 192 <= block_size,
+                    2..=5 => (576u64 << (bs_code - 2)) <= block_size,
+                    6 => (*data.get(i + 4 + seqlen).unwrap_or(&0) as u64 + 1) <= block_size,
+                    7 => {
+                        let hi = *data.get(i + 4 + seqlen).unwrap_or(&0) as u64;
+                        let lo = *data.get(i + 5 + seqlen).unwrap_or(&0) as u64;
+                        ((hi << 8) | lo) + 1 <= block_size
+                    }
+                    8 => 256 <= block_size,
+                    _ => (256u64 << (bs_code - 8)) <= block_size,
+                };
+                if bs_ok && num == frames.len() as u64 {
                     let sample = (frames.len() as u64).saturating_mul(block_size);
                     frames.push((sample, i));
                     i = q + 1;

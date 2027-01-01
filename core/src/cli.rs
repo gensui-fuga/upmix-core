@@ -758,7 +758,11 @@ fn preprocess_to_flac(cli: &Cli, input: &Path) -> Result<Option<PathBuf>> {
     if is_standard {
         return Ok(None);
     }
-    let buf = crate::fileio::read_any(input)?;
+    let mut buf = crate::fileio::read_any(input)?;
+    // 有损格式解码后按 16-bit 存 FLAC（本来就是 16-bit 级精度，别白涨到 24-bit 让文件胖 1.5 倍）
+    if matches!(ext.as_str(), "mp3" | "m4a" | "aac" | "ogg" | "opus" | "wma") && buf.bits_per_sample > 16 {
+        buf.bits_per_sample = 16;
+    }
     if buf.num_channels() == 0 {
         bail!("输入 {} 解码后没有声道", input.display());
     }
