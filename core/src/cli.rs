@@ -595,7 +595,7 @@ fn run_many(
             Err(e) => {
                 failed += 1;
                 // 失败行始终输出（即使 --quiet），并带上输入名：quiet 下没有 [i/N] 行。
-                eprintln!("  ! failed: {}: {e}", input.display());
+                eprintln!("  ! failed: {}: {e:#}", input.display());
             }
         }
     }
@@ -1115,7 +1115,16 @@ fn run_auto(
                         feed.num_channels()
                     );
                 }
-                let s = crate::builtin_sep::separate(&feed)?;
+                let s = crate::builtin_sep::separate_with_progress(&feed, |done, total| {
+                    if total > 0 && (done == total || done == 1 || done % 4 == 0) {
+                        let frac = 0.10 + 0.60 * (done as f64 / total as f64);
+                        emit_progress(
+                            cli,
+                            &format!("分离中 {done}/{total} 窗（内置模型 CPU 推理）"),
+                            Some(frac),
+                        );
+                    }
+                })?;
                 if cli.keep_stems || cli.stem_cache.is_some() {
                     // 以前内置分支不写盘，却还会打印 “stems kept in …”。现在真的写出来。
                     for (name, b) in [

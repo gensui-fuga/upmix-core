@@ -172,11 +172,17 @@ pub mod fileio {
                     // 只有格式/不支持类错误才值得降级；claxon::Error::IoError（文件
                     // 不存在/无权限）也被算进来时，ffmpeg 只会把原始 IO 原因吞掉、
                     // 换成一句“ffmpeg 解不开”。IO 错误直接原样返回。
-                    let is_format = e.chain().any(|c| {
-                        matches!(
-                            c.downcast_ref::<claxon::Error>(),
-                            Some(claxon::Error::FormatError(_)) | Some(claxon::Error::Unsupported(_))
-                        )
+                    let is_format = e.chain().any(|c| match c.downcast_ref::<claxon::Error>() {
+                        Some(claxon::Error::FormatError(_))
+                        | Some(claxon::Error::Unsupported(_)) => true,
+                        // open() 解析 metadata 时遇到截断/乱数据常变成 IoError(UnexpectedEof/
+                        // InvalidData)——那也说明文件不标准，应交给 ffmpeg 试一把
+                        // （日志里那种 0.0s 失败 "opening FLAC" 就是被这里错挡掉的）。
+                        Some(claxon::Error::IoError(ioe)) => matches!(
+                            ioe.kind(),
+                            std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::InvalidData
+                        ),
+                        _ => false,
                     });
                     if is_format {
                         // claxon 0.4.3 不支持 32-bit FLAC（帧头 tag 7 被当保留值），

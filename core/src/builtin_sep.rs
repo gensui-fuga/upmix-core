@@ -243,6 +243,15 @@ fn to_stereo_f32(buf: &AudioBuffer) -> (Vec<f32>, Vec<f32>) {
 /// 跑内置分离，返回四个 stem 的 PCM。
 /// 输入必须是 44.1kHz 立体声（调用方负责重采样）。
 pub fn separate(buf: &AudioBuffer) -> Result<StemAudio> {
+    separate_with_progress(buf, |_, _| {})
+}
+
+/// 同 [`separate`]，但每跑完一个窗口回报 `(已完成窗口数, 总窗口数)`（CPU 推理很慢，
+/// 让 GUI/CLI 能看到进度而不是一直停在“分离中”）。
+pub fn separate_with_progress<F: FnMut(usize, usize)>(
+    buf: &AudioBuffer,
+    mut progress: F,
+) -> Result<StemAudio> {
     if buf.num_frames() == 0 {
         anyhow::bail!("输入音频为空（0 帧），无法分离");
     }
@@ -373,6 +382,8 @@ pub fn separate(buf: &AudioBuffer) -> Result<StemAudio> {
     let mut left = vec![0f32; win];
     let mut right = vec![0f32; win];
     let mut pos = 0usize;
+    let total_windows = (n + hop - 1) / hop;
+    let mut done_windows = 0usize;
     while pos < n {
         for i in 0..win {
             let f = pos + i;
@@ -407,6 +418,8 @@ pub fn separate(buf: &AudioBuffer) -> Result<StemAudio> {
             }
         }
         pos += hop;
+        done_windows += 1;
+        progress(done_windows, total_windows);
     }
     // 按权重和归一（中间恒为 1；只有首尾最后/最初半窗会 < 1）。
     for (i, w) in wsum.iter().enumerate() {
