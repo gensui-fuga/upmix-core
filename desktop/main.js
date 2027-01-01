@@ -266,6 +266,7 @@ function buildArgs(opts) {
   // 带值选项统一 --flag=value：路径以 '-' 开头也不会被 clap 当成新选项
   if (opts.batch) a.push(`--batch=${expandHome(opts.batch)}`);
   if (opts.outdir) a.push(`--outdir=${expandHome(opts.outdir)}`);
+  if (Array.isArray(opts.inputs)) for (const f of opts.inputs) a.push(`--inputs=${expandHome(f)}`);
   a.push(`--mode=${opts.mode === 'auto' ? 'auto' : 'fast'}`);
   // 数值参数统一用 --flag=value（负数的 -3 不会 clap 当成新选项）
   if (opts.mode === 'auto') {
@@ -288,7 +289,7 @@ function buildArgs(opts) {
   if (opts.format) a.push(`--format=${opts.format}`);
   if (opts.progress) a.push('--progress');
   // 位置参数放最后并用 -- 终止选项解析：'-song.flac' 这类文件名不再被当成选项
-  if (!opts.batch && opts.input) a.push('--', expandHome(opts.input));
+  if (!opts.batch && !(Array.isArray(opts.inputs) && opts.inputs.length) && opts.input) a.push('--', expandHome(opts.input));
   return a;
 }
 
@@ -413,7 +414,7 @@ function registerIpc() {
     if (child) return { error: '已有任务在运行' };
     const exe = corePath();
     const args = buildArgs(opts || {});
-    if (!opts || (!opts.input && !opts.batch)) return { error: '没有输入文件' };
+    if (!opts || (!opts.input && !opts.batch && !(Array.isArray(opts.inputs) && opts.inputs.length))) return { error: '没有输入文件' };
     logLine(`run: ${exe} ${args.map((a) => (/[\s"]/.test(a) ? JSON.stringify(a) : a)).join(' ')}`);
     let proc;
     try {

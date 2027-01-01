@@ -767,3 +767,10 @@ html.glass-fallback .card .glass-canvas { display: none; }
   outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
+
+/* 文件多选勾选框 */
+.fpick { flex: 0 0 auto; width: 20px; height: 20px; border-radius: 6px; border: 1.5px solid var(--outline-2);
+  display: inline-flex; align-items: center; justify-content: center; cursor: pointer; color: var(--on-accent); }
+.fpick .ms { font-size: 15px; }
+.file-row.picked .fpick { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+.file-row.picked { background: color-mix(in srgb, var(--accent) 9%, transparent); }

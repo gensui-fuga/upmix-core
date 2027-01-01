@@ -26,6 +26,11 @@ pub struct Cli {
     /// 是立体声。用 --batch 时省略此项。
     pub input: Option<PathBuf>,
 
+    /// 指定若干输入文件逐个处理（GUI 多选/脚本用；不扫描目录）。
+    /// 可重复：--inputs a.flac --inputs b.wav
+    #[arg(long = "inputs")]
+    pub inputs: Vec<PathBuf>,
+
     /// 处理这个目录下的所有音频文件。
     #[arg(long)]
     pub batch: Option<PathBuf>,
@@ -193,6 +198,17 @@ pub fn run() -> Result<()> {
         if cli.output.is_some() {
             bail!("--batch 与 --output 不能同时给（批量输出用 --outdir）");
         }
+        if !cli.inputs.is_empty() {
+            bail!("--batch 与 --inputs 不能同时给（--batch 处理整个目录）");
+        }
+    }
+    if !cli.inputs.is_empty() {
+        if cli.input.is_some() {
+            bail!("--inputs 与位置参数 INPUT 不能同时给");
+        }
+        if cli.output.is_some() {
+            bail!("--inputs 与 --output 不能同时给（多文件输出用 --outdir）");
+        }
     }
     if !cli.lfe_gain_db.is_finite()
         || !cli.surround_gain_db.is_finite()
@@ -324,7 +340,7 @@ pub fn run() -> Result<()> {
                 note("--external-demucs 只在 --mode auto 生效");
             }
         }
-        if cli.skip_existing && cli.batch.is_none() {
+        if cli.skip_existing && cli.batch.is_none() && cli.inputs.is_empty() {
             note("--skip-existing 只在 --batch 模式生效");
         }
     }
@@ -369,6 +385,8 @@ pub fn run() -> Result<()> {
     let t0 = Instant::now();
     if let Some(dir) = &cli.batch {
         run_batch(&cli, normalize, dir, t0)
+    } else if !cli.inputs.is_empty() {
+        run_files(&cli, normalize, &cli.inputs, t0)
     } else if let Some(input) = cli.input.clone() {
         let out = cli
             .output
@@ -511,8 +529,26 @@ fn run_batch(cli: &Cli, normalize: NormalizeMode, dir: &Path, t0: Instant) -> Re
             dir.display()
         );
     }
+    run_many(cli, normalize, &files, &format!(" in {}", dir.display()), t0)
+}
+
+/// `--inputs a --inputs b ...`：逐个处理显式给出的文件（等同批量但跳过目录扫描/过滤）。
+fn run_files(cli: &Cli, normalize: NormalizeMode, inputs: &[PathBuf], t0: Instant) -> Result<()> {
+    if inputs.is_empty() {
+        bail!("--inputs 没有给任何文件");
+    }
+    run_many(cli, normalize, inputs, "", t0)
+}
+
+fn run_many(
+    cli: &Cli,
+    normalize: NormalizeMode,
+    files: &[PathBuf],
+    label: &str,
+    t0: Instant,
+) -> Result<()> {
     if !cli.quiet {
-        eprintln!("batch: {} file(s) in {}", files.len(), dir.display());
+        eprintln!("batch: {} file(s){}", files.len(), label);
     }
 
     let mut ok = 0usize;

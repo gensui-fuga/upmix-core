@@ -101,6 +101,7 @@ const DEFAULTS = {
   keepStems: false,
   selected: 0,
   selectedPath: '',
+  multiPick: new Set(),
   manualFiles: [],
   lastLight: 'plain',
   lastDark: 'ink',
@@ -877,7 +878,8 @@ function renderFiles() {
   state.files.forEach((f, i) => {
     const row = document.createElement('div');
     const sel = !state.batch && state.selected === i;
-    row.className = 'file-row' + (sel ? ' sel' : '');
+    const picked = state.multiPick instanceof Set && state.multiPick.has(f.path);
+    row.className = 'file-row' + (sel ? ' sel' : '') + (picked ? ' picked' : '');
     row.dataset.idx = String(i);
     row.setAttribute('role', 'option');
     row.setAttribute('aria-selected', String(sel));
@@ -886,12 +888,19 @@ function renderFiles() {
     const ext = (f.name.split('.').pop() || 'AUDIO').toUpperCase();
     const dup = (nameCount.get(f.name) || 0) > 1;
     const meta = dup ? `<span class="fmeta">${escapeHtml(parentName(f.path))}</span>` : '';
-    row.innerHTML = `<span class="ms" aria-hidden="true">${ICONS.library_music}</span><span class="fname">${escapeHtml(f.name)}</span>${meta}<span class="ftag">${escapeHtml(ext)}</span>` +
+    row.innerHTML = `<span class="fpick" role="checkbox" aria-checked="${picked}" title="勾选，加入批量处理"><span class="ms" aria-hidden="true">${picked ? ICONS.check : ''}</span></span>` +
+      `<span class="ms" aria-hidden="true">${ICONS.library_music}</span><span class="fname">${escapeHtml(f.name)}</span>${meta}<span class="ftag">${escapeHtml(ext)}</span>` +
       `<span class="fcheck"><span class="ms" aria-hidden="true">${ICONS.check}</span></span>`;
-    row.addEventListener('click', () => selectFileRow(i));
+    row.addEventListener('click', (e) => {
+      if (e.target.closest('.fpick')) { togglePick(i); return; }
+      if (e.ctrlKey || e.metaKey) { togglePick(i); return; }
+      if (e.shiftKey) { rangePick(i); return; }
+      selectFileRow(i);
+    });
     row.tabIndex = 0;
     row.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); selectFileRow(i); return; }
+      if (e.key === 'Enter') { e.preventDefault(); selectFileRow(i); return; }
+      if (e.key === ' ') { e.preventDefault(); togglePick(i); return; }
       if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
         e.preventDefault();
         const j = i + (e.key === 'ArrowDown' ? 1 : -1);
@@ -904,6 +913,33 @@ function renderFiles() {
     list.appendChild(row);
   });
   updateRunButton();
+}
+
+/** 勾选/取消勾选一首（多选处理用；勾选自动退出「整个文件夹」批量模式） */
+function togglePick(i) {
+  if (state.running) { toast('正在运行，完成后再改勾选'); return; }
+  const f = state.files[i];
+  if (!f) return;
+  if (!(state.multiPick instanceof Set)) state.multiPick = new Set();
+  if (state.multiPick.has(f.path)) state.multiPick.delete(f.path);
+  else {
+    state.multiPick.add(f.path);
+    state._pickAnchor = i;
+    if (state.batch) { state.batch = false; renderSettingsControls(); }
+  }
+  renderFiles();
+}
+
+/** Shift+点击：从上次勾选行到当前行整段加入已勾选集合 */
+function rangePick(i) {
+  if (state.running) { toast('正在运行，完成后再改勾选'); return; }
+  if (!(state.multiPick instanceof Set)) state.multiPick = new Set();
+  let a = state._pickAnchor;
+  if (a == null || a < 0 || a >= state.files.length) a = state.selected != null ? state.selected : i;
+  const lo = Math.min(a, i), hi = Math.max(a, i);
+  for (let k = lo; k <= hi; k++) state.multiPick.add(state.files[k].path);
+  if (state.batch) { state.batch = false; renderSettingsControls(); }
+  renderFiles();
 }
 
 /** 只切换选中态的 class/aria，不重建整表（不重放行入场动画） */
@@ -974,6 +1010,10 @@ async function refreshFiles(silent = true) {
       }
     }
     state.files = merged;
+    if (state.multiPick instanceof Set) {
+      const alive = new Set(state.files.map(f => f.path));
+      for (const p of [...state.multiPick]) if (!alive.has(p)) state.multiPick.delete(p);
+    }
     state.selected = pickSelectedIndex(state.files, prefer);
     state.selectedPath = state.selected != null ? state.files[state.selected].path : '';
     renderFiles();
@@ -999,6 +1039,7 @@ async function refreshFiles(silent = true) {
 function canStart() {
   if (state.running) return true;
   if (state._ipcBroken) return false;
+  if (state.multiPick instanceof Set && state.multiPick.size > 0) return true;
   if (state.batch) return !!state.indir && state.files.length > 0;
   if (!state.files.length) return false;
   return state.selected != null && state.selected < state.files.length;
@@ -1020,21 +1061,28 @@ function updateRunButton() {
   }
   btn.disabled = !ok;
   btn.classList.remove('running');
-  btn.innerHTML = `<span class="ms" aria-hidden="true">${ICONS.play_arrow}</span><span id="run-label">开始重混 → 5.1</span>`;
+  const nPick = state.multiPick instanceof Set ? state.multiPick.size : 0;
+  btn.innerHTML = `<span class="ms" aria-hidden="true">${ICONS.play_arrow}</span><span id="run-label">${nPick ? `开始重混（已勾选 ${nPick} 首）→ 5.1` : '开始重混 → 5.1'}</span>`;
   const sel = state.batch ? null : state.files[state.selected];
   const modeName = state.mode === 'fast' ? '快速 STFT' : '自动分离 Demucs';
   if (state._ipcBroken) setStatus('窗口接口未就绪（window.upmix 缺失），无法运行。', 'err');
   else if (state.batch && !state.indir) setStatus('批量模式：先选择一个音乐文件夹。', '');
   else if (!state.files.length) setStatus(state.indir ? '文件夹内没有可处理的音频。' : '选择一首歌，然后开始。', '');
   else if (state.batch) setStatus(`文件夹内 ${state.files.length} 首（批量）· ${modeName}`, '');
+  else if (nPick > 0) setStatus(`已勾选 ${nPick} 首（按列表顺序逐首处理）· ${modeName}`, '');
   else if (sel) setStatus(`已选：${sel.name} · ${modeName}`, '');
   else setStatus('选择一首歌，然后开始。', '');
 }
 
 function collectOptions() {
-  const input = state.batch ? null : state.files[state.selected]?.path;
+  const picks = state.multiPick instanceof Set
+    ? state.files.filter(f => state.multiPick.has(f.path)).map(f => f.path)
+    : [];
+  const multi = !state.batch && picks.length > 0;
+  const input = (state.batch || multi) ? null : state.files[state.selected]?.path;
   return {
     input,
+    inputs: multi ? picks : undefined,
     batch: state.batch ? (state.indir || '') : null,
     outdir: state.outdir || '',
     mode: state.mode,
@@ -1287,6 +1335,7 @@ function bindSwitches() {
       set: v => {
         if (v && !state.indir) { toast('先选择音乐文件夹，再打开批量'); return; }
         state.batch = v;
+        if (v && state.multiPick instanceof Set) state.multiPick.clear();
         // 批量 = 整个文件夹：打开时重扫目录（手动 +文件 加入的散文件不参与批量）
         refreshFiles(true);
         renderFiles();
@@ -1890,6 +1939,7 @@ async function loadSettings() {
     }
     state.selected = pickSelectedIndex(state.files, state.selectedPath);
     state.selectedPath = state.selected != null ? state.files[state.selected].path : '';
+    if (!(state.multiPick instanceof Set)) state.multiPick = new Set();
   } else {
     // preview params（白名单校验，坏参数不再让所有面板消失 / 出现 NaN）
     if (q.has('theme') && THEMES.some(t => t.id === q.get('theme'))) state.theme = q.get('theme');
