@@ -774,3 +774,11 @@ html.glass-fallback .card .glass-canvas { display: none; }
 .fpick .ms { font-size: 15px; }
 .file-row.picked .fpick { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
 .file-row.picked { background: color-mix(in srgb, var(--accent) 9%, transparent); }
+
+/* 列表移除按钮 / 清除勾选行 */
+.fdel { flex: 0 0 auto; width: 22px; height: 22px; display: inline-flex; align-items: center; justify-content: center;
+  border-radius: 6px; opacity: .45; cursor: pointer; margin-left: 4px; color: var(--ink-2, inherit); }
+.fdel .ms { font-size: 16px; }
+.fdel:hover { opacity: 1; color: #e5534b; background: color-mix(in srgb, #e5534b 12%, transparent); }
+.file-row.clear-picks { cursor: pointer; font-weight: 600; }
+.file-row.clear-picks:hover { background: color-mix(in srgb, var(--accent) 10%, transparent); }

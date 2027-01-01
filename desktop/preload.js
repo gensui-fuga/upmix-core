@@ -15,6 +15,8 @@ contextBridge.exposeInMainWorld('upmix', {
   cancelUpmix: () => ipcRenderer.invoke('upmix:cancel'),
   logPath: () => ipcRenderer.invoke('logs:path'),
   openLogs: () => ipcRenderer.invoke('logs:open'),
+  checkUpdate: () => ipcRenderer.invoke('update:check'),
+  openExternal: (url) => ipcRenderer.invoke('shell:external', url),
   reportError: (m) => ipcRenderer.send('renderer:error', String(m)),
   // 返回退订函数：重复绑定前可先解绑，不会叠加双份事件
   onUpmixEvent: (cb) => {

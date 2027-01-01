@@ -2385,7 +2385,7 @@ checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
 
 [[package]]
 name = "upmix-cli"
-version = "2.0.4"
+version = "2.0.5"
 dependencies = [
  "anyhow",
  "upmix-core",
@@ -2393,7 +2393,7 @@ dependencies = [
 
 [[package]]
 name = "upmix-core"
-version = "2.0.4"
+version = "2.0.5"
 dependencies = [
  "anyhow",
  "clap",
@@ -2408,7 +2408,7 @@ dependencies = [
 
 [[package]]
 name = "upmix-tui"
-version = "2.0.4"
+version = "2.0.5"
 dependencies = [
  "anyhow",
  "crossterm",

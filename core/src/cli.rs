@@ -31,6 +31,10 @@ pub struct Cli {
     #[arg(long = "inputs")]
     pub inputs: Vec<PathBuf>,
 
+    /// 不自动把「非标准 flac/wav」输入（如 LX 下载的错后缀/怪封装）先转成无损 FLAC 再上混。
+    #[arg(long)]
+    pub no_preprocess: bool,
+
     /// 处理这个目录下的所有音频文件。
     #[arg(long)]
     pub batch: Option<PathBuf>,
@@ -691,6 +695,10 @@ fn process_one(
                 .with_context(|| format!("创建输出目录 {} 失败", parent.display()))?;
         }
     }
+    // LX Music 等下载器给出的文件有时扩展名与真实容器不符（或是有损/怪封装）：
+    // 上混前先无损转成同规格 FLAC 再走正常流程；标准 flac/wav（魔数正确）不动。
+    let pre = preprocess_to_flac(cli, input)?;
+    let work_input = pre.as_deref().unwrap_or(input);
     // 先写同目录临时文件再 rename：中途失败/被取消不会留下半截成品，也不会碰坏已有的同名输出。
     let name = out_path
         .file_name()
@@ -698,11 +706,11 @@ fn process_one(
         .unwrap_or("output");
     let tmp = out_path.with_file_name(format!(".upmix-part-{}-{}", std::process::id(), name));
     let res = match cli.mode.as_str() {
-        "fast" => run_fast(cli, normalize, input, &tmp, out_path, verbose, t0),
-        "auto" => run_auto(cli, input, &tmp, out_path, verbose, t0),
+        "fast" => run_fast(cli, normalize, work_input, &tmp, out_path, verbose, t0),
+        "auto" => run_auto(cli, work_input, &tmp, out_path, verbose, t0),
         _ => unreachable!(),
     };
-    match res {
+    let out_res = match res {
         Ok(()) => {
             std::fs::rename(&tmp, out_path)
                 .with_context(|| format!("rename {} -> {}", tmp.display(), out_path.display()))?;
@@ -715,7 +723,70 @@ fn process_one(
             let _ = std::fs::remove_file(&tmp);
             Err(e)
         }
+    };
+    if let Some(p) = &pre {
+        let _ = std::fs::remove_file(p);
     }
+    out_res
+}
+
+/// 把非标准输入（扩展名与魔数不符、或有损/怪容器）读出来落成同采样率/同位深的无损 FLAC，
+/// 返回临时文件路径；标准 flac/wav 返回 None。转换只做解码→FLAC 无损失真，不重采样。
+fn preprocess_to_flac(cli: &Cli, input: &Path) -> Result<Option<PathBuf>> {
+    if cli.no_preprocess {
+        return Ok(None);
+    }
+    let ext = ext_of(input);
+    use std::io::Read;
+    let magic_ok = std::fs::File::open(input)
+        .and_then(|mut f| {
+            let mut m = [0u8; 4];
+            f.read_exact(&mut m).map(|_| m)
+        })
+        .map(|m| {
+            (ext == "flac" && &m == b"fLaC") || ((ext == "wav" || ext == "wave") && &m == b"RIFF")
+        })
+        .unwrap_or(false);
+    // 酷狗加密歌解密后常见「魔数看着像 FLAC/RIFF 但头部/帧不标准」：flac 再让 claxon 打开一次
+    // 校验 metadata 是否可解析，打不开就让它走下面的解码→标准 FLAC 转换。
+    let is_standard = magic_ok
+        && if ext == "flac" {
+            claxon::FlacReader::open(input).is_ok()
+        } else {
+            true
+        };
+    if is_standard {
+        return Ok(None);
+    }
+    let buf = crate::fileio::read_any(input)?;
+    if buf.num_channels() == 0 {
+        bail!("输入 {} 解码后没有声道", input.display());
+    }
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    input.to_string_lossy().hash(&mut h);
+    let stem = input
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("track");
+    let safe: String = stem.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').take(24).collect();
+    let tmp = std::env::temp_dir().join(format!(
+        "upmix-pre-{:016x}-{}.flac",
+        h.finish(),
+        if safe.is_empty() { "track" } else { safe.as_str() }
+    ));
+    if !cli.quiet {
+        eprintln!(
+            "[preprocess] {} 不是标准 flac/wav（.{ext}），先无损转成 FLAC（{} ch / {} Hz / {}-bit）再上混",
+            input.display(),
+            buf.num_channels(),
+            buf.sample_rate,
+            buf.bits_per_sample
+        );
+    }
+    crate::io::flac::write(&tmp, &buf, Some(input))
+        .with_context(|| format!("预处理 {} -> {} 失败", input.display(), tmp.display()))?;
+    Ok(Some(tmp))
 }
 
 // ---------------------------------------------------------------- fast mode

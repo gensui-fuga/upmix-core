@@ -103,6 +103,7 @@ const DEFAULTS = {
   selectedPath: '',
   multiPick: new Set(),
   manualFiles: [],
+  hiddenFiles: [],
   lastLight: 'plain',
   lastDark: 'ink',
   fast: { lfeGain: -3, surGain: -3, surDelay: 12, vocal: 2, win: 4096 },
@@ -861,9 +862,21 @@ function renderFiles() {
     k.innerHTML = `<span class="ms" aria-hidden="true">${ICONS.check}</span><span class="fname">${state.files.length ? `批量：处理文件夹内 ${fmtCount(state.files.length)}` : '批量：文件夹内没有可处理的音频'}</span>`;
     return k;
   })() : null;
+  const pickedCount = state.multiPick instanceof Set ? state.multiPick.size : 0;
+  const clearRow = pickedCount > 0 ? (() => {
+    const c = document.createElement('div');
+    c.className = 'file-row clear-picks';
+    c.setAttribute('role', 'button');
+    c.tabIndex = 0;
+    c.innerHTML = `<span class="ms" aria-hidden="true">${ICONS.close}</span><span class="fname">清除已勾选（${pickedCount} 首）</span>`;
+    c.addEventListener('click', () => { if (state.multiPick instanceof Set) state.multiPick.clear(); renderFiles(); });
+    return c;
+  })() : null;
   if (!state.files.length) {
     list.innerHTML = '';
     if (batchRow) list.appendChild(batchRow);
+  if (clearRow) list.appendChild(clearRow);
+    if (clearRow) list.appendChild(clearRow);
     const empty = document.createElement('div');
     empty.className = 'file-empty';
     empty.innerHTML = `<span class="ms" aria-hidden="true">${ICONS.library_music}</span>${state.indir ? '文件夹内没有可处理的音频' : '还没有音频文件，选择或拖入一个文件夹'}`;
@@ -873,6 +886,7 @@ function renderFiles() {
   }
   list.innerHTML = '';
   if (batchRow) list.appendChild(batchRow);
+  if (clearRow) list.appendChild(clearRow);
   const nameCount = new Map();
   for (const f of state.files) nameCount.set(f.name, (nameCount.get(f.name) || 0) + 1);
   state.files.forEach((f, i) => {
@@ -890,8 +904,10 @@ function renderFiles() {
     const meta = dup ? `<span class="fmeta">${escapeHtml(parentName(f.path))}</span>` : '';
     row.innerHTML = `<span class="fpick" role="checkbox" aria-checked="${picked}" title="勾选，加入批量处理"><span class="ms" aria-hidden="true">${picked ? ICONS.check : ''}</span></span>` +
       `<span class="ms" aria-hidden="true">${ICONS.library_music}</span><span class="fname">${escapeHtml(f.name)}</span>${meta}<span class="ftag">${escapeHtml(ext)}</span>` +
-      `<span class="fcheck"><span class="ms" aria-hidden="true">${ICONS.check}</span></span>`;
+      `<span class="fcheck"><span class="ms" aria-hidden="true">${ICONS.check}</span></span>` +
+      `<span class="fdel" role="button" title="从列表移除（不删除硬盘文件）"><span class="ms" aria-hidden="true">close</span></span>`;
     row.addEventListener('click', (e) => {
+      if (e.target.closest('.fdel')) { removeFromList(i); return; }
       if (e.target.closest('.fpick')) { togglePick(i); return; }
       if (e.ctrlKey || e.metaKey) { togglePick(i); return; }
       if (e.shiftKey) { rangePick(i); return; }
@@ -940,6 +956,23 @@ function rangePick(i) {
   for (let k = lo; k <= hi; k++) state.multiPick.add(state.files[k].path);
   if (state.batch) { state.batch = false; renderSettingsControls(); }
   renderFiles();
+}
+
+/** 从列表移除一首（持久化进 hiddenFiles，不删除硬盘文件） */
+function removeFromList(i) {
+  if (state.running) { toast('正在运行，完成后才能移除'); return; }
+  const f = state.files[i];
+  if (!f) return;
+  if (!Array.isArray(state.hiddenFiles)) state.hiddenFiles = [];
+  if (!state.hiddenFiles.includes(f.path)) state.hiddenFiles.push(f.path);
+  if (Array.isArray(state.manualFiles)) state.manualFiles = state.manualFiles.filter(p => p !== f.path);
+  if (state.multiPick instanceof Set) state.multiPick.delete(f.path);
+  state.files = state.files.filter(x => x.path !== f.path);
+  if (state.selected != null && state.selected >= state.files.length) state.selected = state.files.length ? state.files.length - 1 : null;
+  state.selectedPath = state.selected != null ? state.files[state.selected].path : '';
+  renderFiles();
+  try { save(); } catch (e) { /* ignore */ }
+  toast(`已从列表移除：${f.name}（不删除硬盘文件）`);
 }
 
 /** 只切换选中态的 class/aria，不重建整表（不重放行入场动画） */
@@ -1009,7 +1042,8 @@ async function refreshFiles(silent = true) {
         if (!seen.has(key)) { seen.add(key); merged.push({ path: p, name: baseName(p) }); }
       }
     }
-    state.files = merged;
+    const hidden = new Set((Array.isArray(state.hiddenFiles) ? state.hiddenFiles : []).map(normPath));
+    state.files = merged.filter(f => !hidden.has(normPath(f.path)));
     if (state.multiPick instanceof Set) {
       const alive = new Set(state.files.map(f => f.path));
       for (const p of [...state.multiPick]) if (!alive.has(p)) state.multiPick.delete(p);
@@ -1551,6 +1585,31 @@ function bindSettings() {
   if (api && api.logPath) {
     api.logPath().then((p) => { const el = $('#log-path'); if (el && p) el.value = p; }).catch(() => {});
   }
+  async function checkUpdate(manual) {
+    const hint = $('#update-hint');
+    const rel = $('#btn-open-release');
+    if (!api || !api.checkUpdate) { if (hint) hint.textContent = '当前为预览模式，无法检查更新。'; return; }
+    if (hint) hint.textContent = '正在检查更新…';
+    let r = null;
+    try { r = await api.checkUpdate(); } catch (e) { r = { ok: false, error: (e && e.message) || String(e) }; }
+    if (!r || r.ok === false) {
+      if (hint) hint.textContent = `当前版本 ${(r && r.current) || ''} · 检查失败：${(r && r.error) || '网络错误'}`;
+      if (manual) toast('检查更新失败：' + ((r && r.error) || '网络错误'), 4000);
+      return;
+    }
+    if (r.hasUpdate) {
+      if (hint) hint.textContent = `发现新版本 v${r.latest}（当前 v${r.current}）`;
+      if (rel) { rel.hidden = false; rel.onclick = () => api.openExternal(r.url); }
+      if (manual) toast(`发现新版本 v${r.latest}`, 4000);
+    } else {
+      if (hint) hint.textContent = `已是最新版本 v${r.current}`;
+      if (rel) rel.hidden = true;
+      if (manual) toast(`已是最新版本 v${r.current}`);
+    }
+  }
+  const btnUpdate = $('#btn-check-update');
+  if (btnUpdate) btnUpdate.addEventListener('click', () => checkUpdate(true));
+  setTimeout(() => { try { checkUpdate(false); } catch (e) { /* ignore */ } }, 2500);
   // settings image buttons
   $$('[data-pick]').forEach(b => b.addEventListener('click', () => chooseImage(b.dataset.pick)));
   $$('[data-clear]').forEach(b => b.addEventListener('click', () => clearImage(b.dataset.clear)));
@@ -1613,6 +1672,7 @@ async function pickFiles() {
       const key = normPath(p);
       if (known.has(key)) continue;
       known.add(key);
+      if (Array.isArray(state.hiddenFiles)) state.hiddenFiles = state.hiddenFiles.filter(x => normPath(x) !== key);
       state.files.push({ path: p, name: baseName(p) });
       manual.push(p);
       state.selectedPath = p;
@@ -1937,6 +1997,11 @@ async function loadSettings() {
         if (!seen.has(key)) { seen.add(key); state.files.push({ path: p, name: baseName(p) }); }
       }
     }
+    if (!Array.isArray(state.hiddenFiles)) state.hiddenFiles = [];
+    if (state.hiddenFiles.length) {
+      const hs = new Set(state.hiddenFiles.map(normPath));
+      state.files = state.files.filter(f => !hs.has(normPath(f.path)));
+    }
     state.selected = pickSelectedIndex(state.files, state.selectedPath);
     state.selectedPath = state.selected != null ? state.files[state.selected].path : '';
     if (!(state.multiPick instanceof Set)) state.multiPick = new Set();
@@ -2149,6 +2214,7 @@ async function init() {
   });
   // 关窗前把 300ms 节流里没落盘的设置补写一次
   window.addEventListener('beforeunload', () => {
+    try { if (state.multiPick instanceof Set) state.multiPick.clear(); } catch (e) { /* ignore */ }
     if (api) { clearTimeout(saveTimer); try { api.saveSettings(snapshot()); } catch (e) { /* ignore */ } }
   });
 

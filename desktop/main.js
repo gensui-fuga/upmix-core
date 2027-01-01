@@ -317,6 +317,29 @@ function registerIpc() {
     return next;
   });
   ipcMain.handle('logs:path', () => ensureLogFile());
+  ipcMain.handle('update:check', async () => {
+    const current = app.getVersion();
+    try {
+      const r = await fetch('https://api.github.com/repos/gensui-fuga/upmix-core/releases/latest', {
+        headers: { 'User-Agent': 'upmix-desktop', Accept: 'application/vnd.github+json' },
+        signal: AbortSignal.timeout(8000),
+      });
+      if (!r.ok) return { ok: false, error: `HTTP ${r.status}`, current };
+      const j = await r.json();
+      const latest = String(j.tag_name || '').replace(/^v/, '');
+      const pa = current.replace(/^v/, '').split('.').map(Number);
+      const pb = latest.split('.').map(Number);
+      let d = 0;
+      for (let i = 0; i < 3; i++) { const x = pa[i] || 0, y = pb[i] || 0; if (x !== y) { d = x - y; break; } }
+      return { ok: true, current, latest, hasUpdate: d < 0, url: j.html_url || '', notes: String(j.body || '').slice(0, 2000) };
+    } catch (e) {
+      return { ok: false, error: (e && e.message) ? e.message : String(e), current };
+    }
+  });
+  ipcMain.handle('shell:external', async (_e, url) => {
+    if (!/^https:\/\/github\.com\//.test(String(url))) return false;
+    try { await shell.openExternal(String(url)); return true; } catch (e) { return false; }
+  });
   ipcMain.handle('logs:open', async () => {
     const f = ensureLogFile();
     if (!f) return { ok: false, error: '无法创建日志文件' };
