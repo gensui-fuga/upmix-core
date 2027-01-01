@@ -581,7 +581,7 @@ mod tests {
         // ……而 read_any 走 ffmpeg 降级，应该给出和源相同的形状。
         let back = crate::fileio::read_any(&path).expect("ffmpeg 降级也没接住坏帧文件");
         assert_eq!(back.sample_rate, 48000);
-        assert_eq!(back.bits_per_sample, 24, "ffmpeg 侧走 pcm_s24le，位深是 24");
+        assert_eq!(back.bits_per_sample, 16, "16-bit 源走 ffmpeg 降级后被还原为真实 16-bit（不再假 24-bit）");
         assert!(back.num_frames() > n / 2, "解出来的长度短得离谱");
         let _ = std::fs::remove_file(path);
     }
