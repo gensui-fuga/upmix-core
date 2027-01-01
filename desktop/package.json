@@ -1,6 +1,6 @@
 {
   "name": "upmix-desktop",
-  "version": "2.0.7",
+  "version": "2.0.8",
   "private": true,
   "description": "Upmix Desktop — 5.1 stereo upmixer GUI (Electron + Material You / Liquid Glass)",
   "main": "main.js",

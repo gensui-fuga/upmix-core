@@ -782,3 +782,9 @@ html.glass-fallback .card .glass-canvas { display: none; }
 .fdel:hover { opacity: 1; color: #e5534b; background: color-mix(in srgb, #e5534b 12%, transparent); }
 .file-row.clear-picks { cursor: pointer; font-weight: 600; }
 .file-row.clear-picks:hover { background: color-mix(in srgb, var(--accent) 10%, transparent); }
+
+/* 全选 / 取消全选工具条 */
+.file-pickbar { display: flex; gap: 8px; align-items: center; cursor: default; }
+.file-pickbar .pick-btn { height: 28px; padding: 0 10px; font-size: 13px; border-radius: 9px; }
+.file-pickbar .pick-btn[disabled] { opacity: .45; }
+.file-pickbar .fpick-count { font-size: 12px; opacity: .7; margin-left: 2px; }

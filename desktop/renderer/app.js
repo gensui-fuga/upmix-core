@@ -863,20 +863,22 @@ function renderFiles() {
     return k;
   })() : null;
   const pickedCount = state.multiPick instanceof Set ? state.multiPick.size : 0;
-  const clearRow = pickedCount > 0 ? (() => {
-    const c = document.createElement('div');
-    c.className = 'file-row clear-picks';
-    c.setAttribute('role', 'button');
-    c.tabIndex = 0;
-    c.innerHTML = `<span class="ms" aria-hidden="true">${ICONS.close}</span><span class="fname">清除已勾选（${pickedCount} 首）</span>`;
-    c.addEventListener('click', () => { if (state.multiPick instanceof Set) state.multiPick.clear(); renderFiles(); });
-    return c;
+  const totalFiles = state.files.length;
+  const pickBar = totalFiles > 0 ? (() => {
+    const bar = document.createElement('div');
+    bar.className = 'file-row file-pickbar';
+    const allPicked = pickedCount >= totalFiles;
+    bar.innerHTML = `<button class="btn soft pick-btn" id="btn-pick-all" ${allPicked ? 'disabled' : ''}>全选</button>` +
+      `<button class="btn soft pick-btn" id="btn-pick-none" ${pickedCount === 0 ? 'disabled' : ''}>取消全选</button>` +
+      `<span class="fpick-count">已勾选 ${pickedCount} / ${totalFiles} 首</span>`;
+    bar.querySelector('#btn-pick-all').addEventListener('click', () => pickAll());
+    bar.querySelector('#btn-pick-none').addEventListener('click', () => pickNone());
+    return bar;
   })() : null;
   if (!state.files.length) {
     list.innerHTML = '';
     if (batchRow) list.appendChild(batchRow);
-  if (clearRow) list.appendChild(clearRow);
-    if (clearRow) list.appendChild(clearRow);
+    if (pickBar) list.appendChild(pickBar);
     const empty = document.createElement('div');
     empty.className = 'file-empty';
     empty.innerHTML = `<span class="ms" aria-hidden="true">${ICONS.library_music}</span>${state.indir ? '文件夹内没有可处理的音频' : '还没有音频文件，选择或拖入一个文件夹'}`;
@@ -886,7 +888,7 @@ function renderFiles() {
   }
   list.innerHTML = '';
   if (batchRow) list.appendChild(batchRow);
-  if (clearRow) list.appendChild(clearRow);
+  if (pickBar) list.appendChild(pickBar);
   const nameCount = new Map();
   for (const f of state.files) nameCount.set(f.name, (nameCount.get(f.name) || 0) + 1);
   state.files.forEach((f, i) => {
@@ -943,6 +945,24 @@ function togglePick(i) {
     state._pickAnchor = i;
     if (state.batch) { state.batch = false; renderSettingsControls(); }
   }
+  renderFiles();
+}
+
+/** 全选当前列表（勾选全部文件；自动退出「整个文件夹」批量模式） */
+function pickAll() {
+  if (state.running) { toast('正在运行，完成后再改勾选'); return; }
+  if (!state.files.length) return;
+  if (!(state.multiPick instanceof Set)) state.multiPick = new Set();
+  for (const f of state.files) state.multiPick.add(f.path);
+  if (state.batch) { state.batch = false; renderSettingsControls(); }
+  renderFiles();
+  toast(`已全选 ${state.files.length} 首`);
+}
+
+/** 取消全选：清空所有勾选 */
+function pickNone() {
+  if (state.running) { toast('正在运行，完成后再改勾选'); return; }
+  if (state.multiPick instanceof Set) state.multiPick.clear();
   renderFiles();
 }
 
